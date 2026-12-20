@@ -6,6 +6,8 @@
 
 mod authority;
 pub mod backup;
+#[cfg(feature = "experimental-pager")]
+pub mod pager;
 pub mod restore;
 mod restore_recovery;
 pub use restore_recovery::{

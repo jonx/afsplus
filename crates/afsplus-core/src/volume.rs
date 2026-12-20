@@ -1935,7 +1935,7 @@ impl<D: BlockDevice> Volume<D> {
         content: &[u8],
         now: Timespec,
     ) -> Result<(), CoreError> {
-        self.write_file_at_with_limits(object_id, offset, content, now, None)
+        self.write_file_at_with_limits(object_id, offset, content, now, None, false)
     }
 
     /// Atomic write with explicit touched-block and local extent-record budgets.
@@ -1960,10 +1960,22 @@ impl<D: BlockDevice> Volume<D> {
         now: Timespec,
         limits: FileEditLimits,
     ) -> Result<(), CoreError> {
-        if limits.max_blocks == 0 || limits.max_records == 0 || limits.max_records == usize::MAX {
-            return Err(CoreError::PrototypeLimit("file edit limits invalid"));
-        }
-        self.write_file_at_with_limits(object_id, offset, content, now, Some(limits))
+        self.write_file_at_with_limits(object_id, offset, content, now, Some(limits), false)
+    }
+
+    /// One checkpoint transaction with a stable source. The administrator's
+    /// and file's in-place opt-ins never weaken range writeback atomicity.
+    pub fn write_file_at_atomic_cow(
+        &mut self,
+        object_id: u64,
+        offset: u64,
+        content: &[u8],
+        now: Timespec,
+        limits: FileEditLimits,
+    ) -> Result<(), CoreError> {
+        self.trace_api(crate::flight::ApiMethod::WriteFileAtBounded, |volume| {
+            volume.write_file_at_with_limits(object_id, offset, content, now, Some(limits), true)
+        })
     }
 
     fn write_file_at_with_limits(
@@ -1973,7 +1985,13 @@ impl<D: BlockDevice> Volume<D> {
         content: &[u8],
         now: Timespec,
         limits: Option<FileEditLimits>,
+        force_cow: bool,
     ) -> Result<(), CoreError> {
+        if limits.is_some_and(|limit| {
+            limit.max_blocks == 0 || limit.max_records == 0 || limit.max_records == usize::MAX
+        }) {
+            return Err(CoreError::PrototypeLimit("file edit limits invalid"));
+        }
         metadata::validate_time(now)?;
         self.ensure_window_closed()?;
         if content.is_empty() {
@@ -2018,8 +2036,9 @@ impl<D: BlockDevice> Volume<D> {
         } else {
             self.load_file_layout(&record)?
         };
-        let overwrite_in_place = (self.data_update_policy == DataUpdatePolicy::InPlacePrivate
-            || record.flags & OBJECT_FLAG_DATA_IN_PLACE != 0)
+        let overwrite_in_place = !force_cow
+            && (self.data_update_policy == DataUpdatePolicy::InPlacePrivate
+                || record.flags & OBJECT_FLAG_DATA_IN_PLACE != 0)
             && !self.snapshots_require_cow()
             && end_offset <= record.size_bytes
             && (first_block..end_block).all(|logical_block| {
