@@ -34,7 +34,7 @@ use afsplus_format::Timespec;
 use afsplus_vfs::{Capabilities, Vfs};
 
 pub const AFSPLUS_AROS_ABI_VERSION: u32 = 2;
-pub const AFSPLUS_AROS_INTERFACE_REVISION: u32 = 22;
+pub const AFSPLUS_AROS_INTERFACE_REVISION: u32 = 23;
 pub const AFSPLUS_AROS_GROUP_BASE: u64 = 0x1;
 pub const AFSPLUS_AROS_GROUP_INTERFACE_QUERY: u64 = 0x2;
 pub const AFSPLUS_AROS_GROUP_DOS_METADATA: u64 = 0x4;
@@ -57,6 +57,7 @@ pub const AFSPLUS_AROS_GROUP_PATHS: u64 = 0x40000;
 pub const AFSPLUS_AROS_GROUP_FORMAT: u64 = 0x80000;
 pub const AFSPLUS_AROS_GROUP_SNAPSHOTS: u64 = 0x100000;
 pub const AFSPLUS_AROS_GROUP_RESTORE_RECOVERY: u64 = 0x200000;
+pub const AFSPLUS_AROS_GROUP_SUBTREE: u64 = 0x400000;
 pub const AFSPLUS_AROS_EXTENT_UNWRITTEN: u32 = 1;
 pub const AFSPLUS_AROS_DIR_RECORD_MAX: u32 = 280;
 pub const AFSPLUS_AROS_KIND_FILE: u32 = 1;
@@ -104,7 +105,8 @@ const AFSPLUS_AROS_GROUPS: u64 = AFSPLUS_AROS_GROUP_BASE
     | AFSPLUS_AROS_GROUP_PATHS
     | AFSPLUS_AROS_GROUP_FORMAT
     | AFSPLUS_AROS_GROUP_SNAPSHOTS
-    | AFSPLUS_AROS_GROUP_RESTORE_RECOVERY;
+    | AFSPLUS_AROS_GROUP_RESTORE_RECOVERY
+    | AFSPLUS_AROS_GROUP_SUBTREE;
 
 // Published C capability identities of `api/filesystem_v2.h`. They are
 // independent of the Rust mask and never renumbered.
@@ -2192,6 +2194,46 @@ pub extern "C" fn afsplus_aros_watch_add(
             .adapter
             .add_watch(optional_lock(base_lock), name)?;
         write_output(output_watch, watch)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn afsplus_aros_subtree_add(
+    filesystem: *mut AfsplusAros,
+    base_lock: u64,
+    name: *const u8,
+    name_length: u32,
+    output_watch: *mut u64,
+) -> i32 {
+    bridge_status(filesystem, || {
+        require_output(output_watch)?;
+        let name = input_bytes(name, name_length)?;
+        let watch = bridge_mut(filesystem)?
+            .adapter
+            .add_subtree_watch(optional_lock(base_lock), name)?;
+        write_output(output_watch, watch)
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn afsplus_aros_subtree_path(
+    filesystem: *mut AfsplusAros,
+    watch: u64,
+    destination: *mut u8,
+    capacity: u32,
+    output_length: *mut u32,
+) -> i32 {
+    bridge_status(filesystem, || {
+        require_output(output_length)?;
+        require_output(destination)?;
+        let path = bridge_mut(filesystem)?.adapter.watch_relative(watch)?;
+        if path.len() > capacity as usize {
+            return Err(ArosError::ObjectTooLarge);
+        }
+        // SAFETY: caller provides capacity bytes separate from the adapter.
+        unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), destination, path.len()) };
+        write_output(output_length, path.len() as u32)
     })
 }
 

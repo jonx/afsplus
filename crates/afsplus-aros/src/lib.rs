@@ -333,6 +333,73 @@ struct Watch {
     object: Option<ObjectId>,
     /// Coalesced: any number of changes since the last drain is one event.
     pending: bool,
+    /// Only subtree requests reserve storage. Empty means rescan.
+    relative: Option<Vec<u8>>,
+}
+
+const RELATIVE_LIMIT: usize = 1023;
+
+impl Watch {
+    // Walk the same retained ancestry as ParentDir. A missing link, cycle or
+    // unrepresentable path must invalidate the tree instead of hiding a change.
+    fn touch_subtree(
+        &mut self,
+        parents: &BTreeMap<ObjectId, (Option<ObjectId>, Vec<u8>)>,
+        mut parent: ObjectId,
+        leaf: &str,
+        encoding: NameEncoding,
+    ) {
+        let (Some(root), Some(relative)) = (self.object, self.relative.as_mut()) else {
+            return;
+        };
+        let mut length = match encoding {
+            NameEncoding::Utf8 => leaf.len(),
+            NameEncoding::Latin1 => leaf.chars().count(),
+        };
+        let start = parent;
+        let mut remaining = parents.len();
+        while parent != root {
+            if parent == OBJECT_ROOT {
+                return;
+            }
+            let Some((Some(next), component)) = parents.get(&parent) else {
+                break;
+            };
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            length = length.saturating_add(component.len() + 1);
+            parent = *next;
+        }
+        let coalesced = self.pending;
+        self.pending = true;
+        relative.clear();
+        if coalesced || parent != root || length > RELATIVE_LIMIT {
+            return;
+        }
+        // Build backwards so a deep path takes linear copying and no allocation.
+        match encoding {
+            NameEncoding::Utf8 => relative.extend(leaf.as_bytes().iter().rev().copied()),
+            NameEncoding::Latin1 => {
+                for ch in leaf.chars().rev() {
+                    let Ok(byte) = u8::try_from(ch) else {
+                        relative.clear();
+                        return;
+                    };
+                    relative.push(byte);
+                }
+            }
+        }
+        parent = start;
+        while parent != root {
+            let (next, component) = &parents[&parent];
+            relative.push(b'/');
+            relative.extend(component.iter().rev().copied());
+            parent = next.expect("validated ancestor");
+        }
+        relative.reverse();
+    }
 }
 
 /// Answers whether an object carries security metadata that the classic
@@ -1121,7 +1188,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
         let target_parent = self.lock_object_or_root(target_base)?;
         let source = self.decode_component(source_name)?;
         let target = self.decode_component(target_name)?;
-        let object_id = self.vfs.lookup(source_parent, &source)?;
+        let (object_id, stored) = self.vfs.lookup_entry(source_parent, &source)?;
         if self.vfs.stat(object_id)?.kind != NodeKind::File {
             return Err(ArosError::ObjectWrongType);
         }
@@ -1146,10 +1213,15 @@ impl<D: BlockDevice> ArosAdapter<D> {
         }
         self.vfs
             .rename(source_parent, &source, target_parent, &target, true, now)?;
-        self.touch(source_parent, &source);
+        self.touch(source_parent, &stored);
         self.touch(target_parent, &target);
-        self.known_parents
-            .insert(object_id, (Some(target_parent), target_name.to_vec()));
+        self.move_entry(
+            object_id,
+            source_parent,
+            &stored,
+            target_parent,
+            target_name,
+        );
         Ok(())
     }
 
@@ -1481,7 +1553,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
         self.ensure_writable()?;
         let parent = self.lock_object_or_root(base)?;
         let decoded = self.decode_component(name)?;
-        let object = self.vfs.lookup(parent, &decoded)?;
+        let (object, stored) = self.vfs.lookup_entry(parent, &decoded)?;
         let stat = self.vfs.stat(object)?;
         // DOS refuses to delete an object whose delete bit forbids it, a
         // file, a directory or a link alike, and one that a lock or file
@@ -1499,7 +1571,8 @@ impl<D: BlockDevice> ArosAdapter<D> {
             NodeKind::Directory => self.vfs.remove_directory(parent, &decoded, now)?,
             NodeKind::Internal => return Err(ArosError::ObjectWrongType),
         }
-        self.touch(parent, &decoded);
+        self.touch(parent, &stored);
+        self.invalidate_subtree_root(object, true);
         Ok(())
     }
 
@@ -1516,14 +1589,55 @@ impl<D: BlockDevice> ArosAdapter<D> {
         let target_parent = self.lock_object_or_root(target_base)?;
         let source = self.decode_component(source_name)?;
         let target = self.decode_component(target_name)?;
-        let object_id = self.vfs.lookup(source_parent, &source)?;
+        let (object_id, stored) = self.vfs.lookup_entry(source_parent, &source)?;
         self.vfs
             .rename(source_parent, &source, target_parent, &target, false, now)?;
-        self.touch(source_parent, &source);
+        self.touch(source_parent, &stored);
         self.touch(target_parent, &target);
-        self.known_parents
-            .insert(object_id, (Some(target_parent), target_name.to_vec()));
+        self.move_entry(
+            object_id,
+            source_parent,
+            &stored,
+            target_parent,
+            target_name,
+        );
         Ok(())
+    }
+
+    // A held DOS lock supplies its own spelling and parent to Examine and
+    // ParentDir, including when NameFromLock duplicates the lock after a move.
+    // Updating known_parents alone only fixes the next step up the chain.
+    fn move_entry(
+        &mut self,
+        object: ObjectId,
+        from: ObjectId,
+        stored: &str,
+        to: ObjectId,
+        name: &[u8],
+    ) {
+        self.invalidate_subtree_root(object, false);
+        self.remember_parent(object, to, name);
+        if !self.lock_counts.contains_key(&object) {
+            return;
+        }
+        // Another hard link can name the very same object in this directory.
+        // Match the old stored spelling, which can differ from the caller's.
+        let matches = |old: &[u8]| match self.config.name_encoding {
+            NameEncoding::Utf8 => old == stored.as_bytes(),
+            NameEncoding::Latin1 => old.iter().copied().map(char::from).eq(stored.chars()),
+        };
+        for lock in self.locks.values_mut() {
+            if lock.object_id == object && lock.parent == Some(from) && matches(&lock.name) {
+                lock.parent = Some(to);
+                lock.name = name.to_vec();
+            }
+        }
+        for file in self.files.values_mut() {
+            if file.object_id == object && file.parent == from && matches(&file.name) {
+                file.parent = to;
+                file.name = name.to_vec();
+            }
+        }
     }
 
     pub fn make_hard_link(
@@ -1831,9 +1945,52 @@ impl<D: BlockDevice> ArosAdapter<D> {
                 key,
                 object,
                 pending: false,
+                relative: None,
             },
         );
         Ok(watch)
+    }
+
+    /// Follow an existing directory by identity, including through moves.
+    pub fn add_subtree_watch(
+        &mut self,
+        base: Option<LockId>,
+        name: &[u8],
+    ) -> Result<WatchId, ArosError> {
+        let object = self.named_object(base, name)?;
+        if self.vfs.stat(object)?.kind != NodeKind::Directory {
+            return Err(ArosError::ObjectWrongType);
+        }
+        let mut path = Vec::new();
+        path.try_reserve_exact(RELATIVE_LIMIT)
+            .map_err(|_| ArosError::NoFreeStore)?;
+        let id = self.add_watch(base, name)?;
+        self.watches.get_mut(&id).expect("new watch").relative = Some(path);
+        Ok(id)
+    }
+
+    /// After drain and before the next mutation. Empty means rescan.
+    pub fn watch_relative(&self, id: WatchId) -> Result<&[u8], ArosError> {
+        self.watches
+            .get(&id)
+            .and_then(|watch| watch.relative.as_deref())
+            .ok_or(ArosError::ObjectNotFound)
+    }
+
+    fn invalidate_subtree_root(&mut self, object: ObjectId, removed: bool) {
+        for watch in self
+            .watches
+            .values_mut()
+            .filter(|w| w.object == Some(object))
+        {
+            if let Some(path) = watch.relative.as_mut() {
+                path.clear();
+                watch.pending = true;
+                if removed {
+                    watch.object = None;
+                }
+            }
+        }
     }
 
     /// `ACTION_REMOVE_NOTIFY`. A pending event of the watch is discarded.
@@ -1863,16 +2020,32 @@ impl<D: BlockDevice> ArosAdapter<D> {
     }
 
     fn touch(&mut self, parent: ObjectId, decoded_name: &str) {
-        let Ok(key) = self.vfs.name_key(decoded_name) else {
-            return;
-        };
-        let object = self.vfs.lookup(parent, decoded_name).ok();
+        // Only classic name watches need a comparison key and fresh lookup.
+        // A subtree-only workload can report a change from retained paths.
+        let mut key = None;
+        let mut object = None;
         for watch in self.watches.values_mut() {
-            let named = watch.parent == parent && watch.key == key && !watch.key.is_empty();
-            if named {
-                watch.object = object;
+            if watch.relative.is_some() {
+                watch.touch_subtree(
+                    &self.known_parents,
+                    parent,
+                    decoded_name,
+                    self.config.name_encoding,
+                );
+                continue;
             }
-            if named || watch.object == Some(parent) {
+            if watch.object == Some(parent) {
+                watch.pending = true;
+            }
+            if watch.parent != parent || watch.key.is_empty() {
+                continue;
+            }
+            let changed = key.get_or_insert_with(|| self.vfs.name_key(decoded_name).ok());
+            if changed.as_ref() == Some(&watch.key) {
+                watch.object =
+                    *object.get_or_insert_with(|| self.vfs.lookup(parent, decoded_name).ok());
+                watch.pending = true;
+            } else if changed.is_none() {
                 watch.pending = true;
             }
         }

@@ -12,6 +12,21 @@
 
 #include <dos/dos64.h>
 #include <dos/notify.h>
+
+/* Build with SDKs predating the opt-in DOS subtree notification ABI. */
+#ifndef NRF_SUBTREE
+#define NRB_SUBTREE 5
+#define NRF_SUBTREE (1UL << NRB_SUBTREE)
+#define NRB_SUBTREE_ACTIVE 30
+#define NRF_SUBTREE_ACTIVE (1UL << NRB_SUBTREE_ACTIVE)
+#define NSMF_RESCAN 1UL
+struct NotifySubtreeMessage {
+    struct NotifyMessage nsm_Message;
+    ULONG nsm_Flags;
+    UWORD nsm_Length;
+    UBYTE nsm_Name[1024];
+};
+#endif
 #include <stddef.h>
 #include <stdint.h>
 
@@ -135,9 +150,15 @@ int32_t afsplus_aros_packet_destroy(
 int32_t afsplus_aros_packet_process(
     struct AfsplusArosPacketContext *context, struct DosPacket *packet);
 
-/* 1 while request is registered through ACTION_ADD_NOTIFY. A handler asks
- * this before it touches the NotifyRequest of a returning NotifyMessage: after
- * EndNotify the application owns that memory again and may have freed it. */
+/* Prepare a public message. NULL means deferred or no delivery. After
+ * ReplyMsg, return it to the packet layer. A zero return means the handler
+ * frees the message with mn_Length, including after EndNotify or teardown.
+ * Never dereference a returning message's request in the handler. */
+struct NotifyMessage *afsplus_aros_packet_notify_take(
+    struct AfsplusArosPacketContext *context, struct NotifyRequest *request);
+uint32_t afsplus_aros_packet_notify_return(
+    struct AfsplusArosPacketContext *context, struct NotifyMessage *message);
+
 uint32_t afsplus_aros_packet_notify_registered(
     const struct AfsplusArosPacketContext *context,
     const struct NotifyRequest *request);

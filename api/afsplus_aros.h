@@ -31,7 +31,7 @@ extern "C" {
  * structure layouts. A caller built against a newer header asks
  * afsplus_aros_interface() before it calls a function of a later group and
  * treats a missing group as ERROR_ACTION_NOT_KNOWN. */
-#define AFSPLUS_AROS_INTERFACE_REVISION UINT32_C(22)
+#define AFSPLUS_AROS_INTERFACE_REVISION UINT32_C(23)
 
 #define AFSPLUS_AROS_GROUP_BASE UINT64_C(0x1)
 #define AFSPLUS_AROS_GROUP_INTERFACE_QUERY UINT64_C(0x2)
@@ -55,6 +55,7 @@ extern "C" {
 #define AFSPLUS_AROS_GROUP_FORMAT UINT64_C(0x80000)
 #define AFSPLUS_AROS_GROUP_SNAPSHOTS UINT64_C(0x100000)
 #define AFSPLUS_AROS_GROUP_RESTORE_RECOVERY UINT64_C(0x200000)
+#define AFSPLUS_AROS_GROUP_SUBTREE UINT64_C(0x400000)
 
 #define AFSPLUS_RESTORE_RECOVERY_CURSOR_MAX UINT32_C(24576)
 #define AFSPLUS_RESTORE_RECOVERY_DONE UINT32_C(1)
@@ -803,6 +804,17 @@ int32_t afsplus_aros_watch_remove(struct AfsplusAros *filesystem,
     uint64_t watch);
 int32_t afsplus_aros_watch_drain(struct AfsplusAros *filesystem,
     uint64_t *watches, uint32_t capacity, uint32_t *output_count);
+
+/* Revision 23, AFSPLUS_AROS_GROUP_SUBTREE. Watches an existing directory
+ * by identity. Uses watch_remove and watch_drain above. Call subtree_path
+ * immediately after drain, before another mutation. Writes up to 1023 bytes
+ * in volume encoding, without a terminator. Zero length means rescan. */
+int32_t afsplus_aros_subtree_add(struct AfsplusAros *filesystem,
+    uint64_t base_lock, const uint8_t *name, uint32_t name_length,
+    uint64_t *output_watch);
+int32_t afsplus_aros_subtree_path(struct AfsplusAros *filesystem,
+    uint64_t watch, uint8_t *destination, uint32_t capacity,
+    uint32_t *output_length);
 
 /* Group AFSPLUS_AROS_GROUP_OBSERVE. Every failed call on a mounted instance
  * that describes the volume or its device enters the health log.

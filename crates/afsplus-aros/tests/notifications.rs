@@ -143,3 +143,149 @@ fn watch_table_is_bounded() {
     assert_eq!(adapter.drain_watches(&mut ids), 1);
     assert_eq!(ids[0], 4);
 }
+
+#[test]
+fn moved_drawer_keeps_its_locks_and_notifies_both_parents() {
+    let mut fs = adapter(8);
+    let from = fs.create_directory(None, b"From", timestamp(1)).unwrap();
+    let to = fs.create_directory(None, b"To", timestamp(2)).unwrap();
+    let held = fs
+        .create_directory(Some(from), b"Project", timestamp(3))
+        .unwrap();
+    let other = fs
+        .locate(Some(from), b"project", LockAccess::Shared)
+        .unwrap();
+    let old_parent = fs.add_watch(None, b"From").unwrap();
+    let new_parent = fs.add_watch(None, b"To").unwrap();
+    let old_name = fs.add_watch(Some(from), b"Project").unwrap();
+    let new_name = fs.add_watch(Some(to), b"Renamed").unwrap();
+    fs.rename(Some(from), b"PROJECT", Some(to), b"Renamed", timestamp(4))
+        .unwrap();
+    assert_eq!(drain(&mut fs), [old_parent, new_parent, old_name, new_name]);
+    // NameFromLock duplicates, examines and walks up from the held lock.
+    let copy = fs.locate(Some(held), b"", LockAccess::Shared).unwrap();
+    for lock in [held, other, copy] {
+        assert_eq!(fs.examine_lock(lock).unwrap().name, b"Renamed");
+        let parent = fs.parent_lock(lock).unwrap().unwrap();
+        assert!(fs.same_lock(Some(parent), Some(to)).unwrap());
+        fs.free_lock(parent).unwrap();
+    }
+    let file = fs
+        .open(Some(held), b"file", OpenMode::NewFile, timestamp(5))
+        .unwrap();
+    fs.close(file).unwrap();
+    assert_eq!(drain(&mut fs), [new_name]);
+}
+
+#[test]
+fn close_after_move_reports_the_new_entry_without_moving_another_hard_link() {
+    let mut fs = adapter(8);
+    let from = fs.create_directory(None, b"From", timestamp(1)).unwrap();
+    let to = fs.create_directory(None, b"To", timestamp(2)).unwrap();
+    let file = fs
+        .open(Some(from), b"Draft", OpenMode::ReadWrite, timestamp(3))
+        .unwrap();
+    let held = fs.lock_from_file(file).unwrap();
+    fs.make_hard_link(Some(from), b"Alias", held, timestamp(4))
+        .unwrap();
+    let alias = fs
+        .open(Some(from), b"Alias", OpenMode::OldFile, timestamp(5))
+        .unwrap();
+    let old_parent = fs.add_watch(Some(from), b"").unwrap();
+    let new_parent = fs.add_watch(Some(to), b"").unwrap();
+    fs.rename(Some(from), b"draft", Some(to), b"Final", timestamp(6))
+        .unwrap();
+    assert_eq!(drain(&mut fs), [old_parent, new_parent]);
+    assert_eq!(fs.examine_file(file).unwrap().name, b"Final");
+    assert_eq!(fs.examine_lock(held).unwrap().name, b"Final");
+    let parent = fs.parent_of_file(file).unwrap();
+    assert!(fs.same_lock(Some(parent), Some(to)).unwrap());
+    assert_eq!(fs.examine_file(alias).unwrap().name, b"Alias");
+    let alias_parent = fs.parent_of_file(alias).unwrap();
+    assert!(fs.same_lock(Some(alias_parent), Some(from)).unwrap());
+    fs.write(file, b"new", timestamp(7)).unwrap();
+    fs.close(file).unwrap();
+    assert_eq!(drain(&mut fs), [new_parent]);
+    fs.close(alias).unwrap();
+    assert!(drain(&mut fs).is_empty());
+}
+
+#[test]
+fn subtree_follows_directory_and_reports_relative_changes_or_rescan() {
+    let mut fs = adapter(3);
+    let src = fs.create_directory(None, b"src", timestamp(1)).unwrap();
+    let lib = fs
+        .create_directory(Some(src), b"lib", timestamp(2))
+        .unwrap();
+    let dst = fs.create_directory(None, b"dst", timestamp(3)).unwrap();
+    let all = fs.add_subtree_watch(None, b"").unwrap();
+    let from = fs.add_subtree_watch(None, b"SRC").unwrap();
+    let to = fs.add_subtree_watch(Some(dst), b"").unwrap();
+    assert_eq!(fs.add_watch(None, b"unused"), Err(ArosError::NoFreeStore));
+    let f = fs
+        .open(Some(lib), b"x", OpenMode::NewFile, timestamp(4))
+        .unwrap();
+    assert_eq!(drain(&mut fs), [all, from]);
+    assert_eq!(fs.watch_relative(from).unwrap(), b"lib/x");
+    assert_eq!(fs.watch_relative(all).unwrap(), b"src/lib/x");
+    fs.write(f, b"data", timestamp(5)).unwrap();
+    fs.close(f).unwrap();
+    assert_eq!(drain(&mut fs), [all, from]);
+    assert_eq!(fs.watch_relative(from).unwrap(), b"lib/x");
+    fs.rename(Some(lib), b"X", Some(dst), b"y", timestamp(6))
+        .unwrap();
+    assert_eq!(drain(&mut fs), [all, from, to]);
+    assert_eq!(fs.watch_relative(from).unwrap(), b"lib/x");
+    assert_eq!(fs.watch_relative(to).unwrap(), b"y");
+    assert_eq!(fs.watch_relative(all).unwrap(), b"");
+    fs.rename(None, b"dst", None, b"moved", timestamp(7))
+        .unwrap();
+    assert_eq!(drain(&mut fs), [all, to]);
+    assert_eq!(fs.watch_relative(to).unwrap(), b"");
+    fs.delete_object(Some(dst), b"Y", timestamp(8)).unwrap();
+    assert_eq!(drain(&mut fs), [all, to]);
+    assert_eq!(fs.watch_relative(to).unwrap(), b"y");
+    assert_eq!(fs.watch_relative(all).unwrap(), b"moved/y");
+}
+
+#[test]
+fn subtree_overlong_path_forces_rescan_without_truncating() {
+    let mut fs = adapter(1);
+    let all = fs.add_subtree_watch(None, b"").unwrap();
+    let mut base = None;
+    for _ in 0..12 {
+        base = Some(
+            fs.create_directory(base, &[b'a'; 96], timestamp(1))
+                .unwrap(),
+        );
+        assert_eq!(drain(&mut fs), [all]);
+    }
+    assert_eq!(fs.watch_relative(all).unwrap(), b"");
+}
+
+#[test]
+fn deleted_tree_invalidates_once_and_does_not_follow_replacements() {
+    let mut fs = adapter(2);
+    assert_eq!(
+        fs.add_subtree_watch(None, b"absent"),
+        Err(ArosError::ObjectNotFound)
+    );
+    let file = fs
+        .open(None, b"file", OpenMode::NewFile, timestamp(0))
+        .unwrap();
+    fs.close(file).unwrap();
+    assert_eq!(
+        fs.add_subtree_watch(None, b"file"),
+        Err(ArosError::ObjectWrongType)
+    );
+    let root = fs.create_directory(None, b"project", timestamp(1)).unwrap();
+    let watch = fs.add_subtree_watch(Some(root), b"").unwrap();
+    fs.free_lock(root).unwrap();
+    fs.delete_object(None, b"project", timestamp(2)).unwrap();
+    assert_eq!(drain(&mut fs), [watch]);
+    assert!(fs.watch_relative(watch).unwrap().is_empty());
+    let replacement = fs.create_directory(None, b"project", timestamp(3)).unwrap();
+    fs.create_directory(Some(replacement), b"src", timestamp(4))
+        .unwrap();
+    assert!(drain(&mut fs).is_empty());
+}

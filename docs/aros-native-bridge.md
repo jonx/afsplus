@@ -711,37 +711,53 @@ layer asks `afsplus_aros_interface` at creation and answers
 `ERROR_ACTION_NOT_KNOWN` for an action whose entry-point group the linked
 library lacks.
 
-Three entry-point groups make a running handler observable without a
-console. `NOTIFY` is a bounded watch table: a watch is a parent directory
-plus the comparison key of a name, so it covers names that do not exist yet
-and any spelling the name policy folds together; a directory watch also fires
-for changes to its entries. Pending state is one flag per watch, so changes
-between two drains are one event and memory does not follow the change rate.
-File writes are reported when the handle closes. `ACTION_ADD_NOTIFY`
-resolves `nr_FullName` to a parent lock plus leaf, registers the watch and
-keeps the request-to-watch pairing in the packet context;
-`ACTION_REMOVE_NOTIFY` and context destruction release it. After every packet
-the layer drains the fired watches and calls the `notify` callback of the
-packet configuration once per request, and at once for `NRF_NOTIFY_INITIAL` on
-an existing object. The handler shell owns the delivery itself: the
-`NotifyMessage` or `Signal`, `nr_MsgCount` and `NRF_WAIT_REPLY` suppression.
-The shell sends messages from its own reply port, waits on that port next to
-the packet port, and takes replied messages back before each batch of
-packets. After `EndNotify` the `NotifyRequest` belongs to the application
-again, so a returning message touches `nr_MsgCount` only while
-`afsplus_aros_packet_notify_registered` still knows the request. A change that arrives while an `NRF_WAIT_REPLY` message is unreplied is
-owed, marked with `NRF_MAGIC` as the AROS RAM handler does, and sent when the
-reply comes back, so it is delayed and never lost. A message can
-stay out for good: `EndNotify` takes back only messages still queued at the
-application, and one already fetched by an application that crashed is never
-replied. The shell dies anyway, so the volume stays dismountable, and in that
-case leaves its reply port behind, set to `PA_IGNORE`, so that a late reply
-queues into valid memory and signals no dead task; the port and the message
-are a deliberate leak of a few dozen bytes.
-`nr_Handler` names the handler port for `EndNotify`, so `ACTION_DIE` is
-`ERROR_OBJECT_IN_USE` while a request is registered and destroying the packet
-context clears `nr_Handler` of every request it still holds. A
-shell that supplies no callback answers `ERROR_ACTION_NOT_KNOWN`.
+The handler exposes changes, health and tracing without a console.
+`NOTIFY` watches a name under a parent directory by its comparison key,
+including a name that does not exist yet. A directory watch also fires for
+changes to immediate entries. Content writes notify on close. A move
+notifies both parents. Held locks and handles keep the moved entry's new
+name and parent for `Examine` and `ParentDir`, including on a duplicate
+lock. Other hard links retain their own names.
+
+`SUBTREE` (interface revision 23) watches an existing directory by identity.
+Each request costs one slot in the shared table (256 by default), up to
+1023 bytes of path storage and one reserved public message. Matching walks
+the retained parent chain for each recursive watch. No per-directory
+registration is needed. A renamed root remains watched. Deleting the root
+invalidates the tree and ends tracking of that object. Register again to
+watch a replacement.
+
+Set `NRF_SUBTREE | NRF_SEND_MESSAGE | NRF_WAIT_REPLY` without `NRF_SEND_SIGNAL`.
+After `StartNotify`, check `NRF_SUBTREE_ACTIVE`. An older handler can accept
+a regular request without enabling recursive delivery. End that request
+before falling back to another watcher. Check `mn_Length` before reading a
+`NotifySubtreeMessage`. Its standard `NotifyMessage` prefix is followed by
+`nsm_Flags`, `nsm_Length` and a NUL-terminated `nsm_Name` in the volume's
+DOS encoding. Length counts bytes excluding the terminator. The path is
+relative to the watched directory with `/` separators. Copy it before
+`ReplyMsg`. Re-examine the indicated entry, including descendants when
+a directory enters or leaves the tree.
+
+`NSMF_RESCAN` with an empty name means to re-read the whole tree. This
+covers `NRF_NOTIFY_INITIAL`, a moved or deleted root, multiple changes
+between drains (including a move within the tree), a missing ancestor,
+an overlong path and changes while a message is outstanding. The handler
+drains watches after each packet. For `NRF_WAIT_REPLY` message delivery,
+registration reserves a reusable message or fails with
+`ERROR_NO_FREE_STORE`. Further changes mark `NRF_MAGIC`. The reply then
+triggers one more delivery without allocating or waiting for another
+change. Classic requests without `NRF_WAIT_REPLY` still allocate per
+message and can lose a notification on allocation failure.
+
+The packet layer checks the request address and monotonic watch identifier
+before updating `nr_MsgCount` on reply. An old reply after `EndNotify`
+cannot affect a new registration at the same address. The inline name
+survives removal until reply, but the request pointer may already be stale.
+`ACTION_DIE` returns `ERROR_OBJECT_IN_USE` while a request is registered.
+Destroying the packet context clears each remaining `nr_Handler`.
+If a program never replies to a fetched message, shutdown leaves that
+message and the reply port allocated with `PA_IGNORE` to make late replies
+safe. A shell without a delivery callback returns `ERROR_ACTION_NOT_KNOWN`.
 
 `OBSERVE` carries health and tracing. Every failed call on a mounted instance
 that describes the volume or its device (device error, failed validation,

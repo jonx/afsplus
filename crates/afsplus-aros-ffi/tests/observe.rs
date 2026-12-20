@@ -446,3 +446,38 @@ fn health_event_kinds_are_the_ones_the_header_publishes() {
     numbers.sort_unstable();
     assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7]);
 }
+
+#[test]
+fn subtree_path_is_bounded_and_denotes_rescan_after_coalescing() {
+    let mut device = formatted(true);
+    let fs = mount(&mut device);
+    let mut watch = 0;
+    assert_eq!(
+        afsplus_aros_subtree_add(fs, 0, ptr::null(), 0, &mut watch),
+        0
+    );
+    let mut path = [0; 16];
+    let (mut length, mut count, mut id) = (0, 0, 0);
+    assert_eq!(mkdir(fs, b"alpha"), 0);
+    assert_eq!(afsplus_aros_watch_drain(fs, &mut id, 1, &mut count), 0);
+    assert_eq!((id, count), (watch, 1));
+    assert_eq!(
+        afsplus_aros_subtree_path(fs, watch, path.as_mut_ptr(), 4, &mut length),
+        207
+    );
+    assert_eq!(
+        afsplus_aros_subtree_path(fs, watch, path.as_mut_ptr(), 16, &mut length),
+        0
+    );
+    assert_eq!(&path[..length as usize], b"alpha");
+    assert_eq!(mkdir(fs, b"beta"), 0);
+    assert_eq!(mkdir(fs, b"gamma"), 0);
+    assert_eq!(afsplus_aros_watch_drain(fs, &mut id, 1, &mut count), 0);
+    assert_eq!(
+        afsplus_aros_subtree_path(fs, watch, path.as_mut_ptr(), 16, &mut length),
+        0
+    );
+    assert_eq!(length, 0);
+    assert_eq!(afsplus_aros_watch_remove(fs, watch), 0);
+    assert_eq!(afsplus_aros_unmount(fs), 0);
+}

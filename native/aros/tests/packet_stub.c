@@ -32,6 +32,7 @@ static uint32_t fsync_count;
 static uint32_t close_count;
 static uint32_t examine_count;
 static uint32_t fail_allocations;
+static uint32_t fail_notify_reserve;
 static uint64_t created_lock_id;
 /* Negative: examine_next yields "entry" forever (the single-entry cases).
  * Otherwise a directory of that many entries named e0, e1, ... */
@@ -116,6 +117,8 @@ static void reset_events(void)
 static void *packet_allocate(void *context, size_t size)
 {
     (void)context;
+    if (fail_notify_reserve && size == sizeof(struct NotifySubtreeMessage))
+        return NULL;
     if (fail_allocations != 0)
     {
         fail_allocations--;
@@ -665,6 +668,28 @@ int32_t afsplus_aros_watch_add(struct AfsplusAros *filesystem,
     assert(filesystem == STUB_FILESYSTEM);
     record('W', base_lock, name, name_length, 0);
     *output_watch = stub_next_watch++;
+    return 0;
+}
+
+static uint32_t stub_rescan;
+
+int32_t afsplus_aros_subtree_add(struct AfsplusAros *filesystem,
+    uint64_t base_lock, const uint8_t *name, uint32_t name_length,
+    uint64_t *output_watch)
+{
+    stub_rescan = 1;
+    return afsplus_aros_watch_add(filesystem, base_lock, name, name_length,
+        output_watch);
+}
+
+int32_t afsplus_aros_subtree_path(struct AfsplusAros *filesystem,
+    uint64_t watch, uint8_t *destination, uint32_t capacity,
+    uint32_t *output_length)
+{
+    assert(filesystem == STUB_FILESYSTEM && watch >= 500);
+    assert(capacity >= 5);
+    *output_length = stub_rescan ? 0 : 5;
+    memcpy(destination, "src/x", *output_length);
     return 0;
 }
 
@@ -1795,6 +1820,102 @@ static void snapshot_packets(struct AfsplusArosPacketConfig config)
     r.operation=AFSPLUS_EXT_SNAPSHOT_CREATE;
     assert(afsplus_aros_packet_process(ctx,&p)==0 && p.dp_Res2==ERROR_READ_PROTECTED);
     assert(afsplus_aros_packet_destroy(ctx)==0); stub_groups=original_groups;
+}
+
+static void subtree_packets(struct AfsplusArosPacketConfig config)
+{
+    struct AfsplusArosPacketContext *ctx = NULL;
+    struct DosPacket packet;
+    struct NotifyRequest request;
+    struct NotifySubtreeMessage *event;
+    struct NotifyMessage *current;
+    uint64_t groups = stub_groups;
+    uint64_t first = stub_next_watch;
+    unsigned i;
+
+    reset_events();
+    delivered_count = 0;
+    memset(&request, 0, sizeof(request));
+    request.nr_FullName = (STRPTR)"AFS+:project";
+    request.nr_Flags = NRF_SUBTREE | NRF_SEND_MESSAGE | NRF_NOTIFY_INITIAL;
+    stub_groups |= AFSPLUS_AROS_GROUP_SUBTREE;
+    assert(afsplus_aros_packet_create(&config, &ctx) == 0);
+    initialize_packet(&packet, ACTION_ADD_NOTIFY);
+    packet.dp_Arg1 = (SIPTR)&request;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res2 == ERROR_BAD_NUMBER);
+    request.nr_Flags |= NRF_WAIT_REPLY;
+    fail_notify_reserve = 1;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res2 == ERROR_NO_FREE_STORE && stub_next_watch == first);
+    assert(!(request.nr_Flags & NRF_SUBTREE_ACTIVE));
+    fail_notify_reserve = 0;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res1 == DOSTRUE && (request.nr_Flags & NRF_SUBTREE_ACTIVE));
+    assert(delivered_count == 1 && delivered[0] == &request);
+    event = (struct NotifySubtreeMessage *)afsplus_aros_packet_notify_take(ctx, &request);
+    assert(event && event->nsm_Message.nm_ExecMessage.mn_Length == sizeof(*event));
+    assert(event->nsm_Flags == NSMF_RESCAN && event->nsm_Length == 0);
+    assert(afsplus_aros_packet_notify_return(ctx, &event->nsm_Message) == 1);
+    stub_rescan = 0;
+    fail_allocations = 1;
+    current = afsplus_aros_packet_notify_take(ctx, &request);
+    assert(current == &event->nsm_Message && request.nr_MsgCount == 1);
+    assert(event->nsm_Flags == 0 && event->nsm_Length == 5);
+    for (i = 0; i < 1000; i++)
+        assert(afsplus_aros_packet_notify_take(ctx, &request) == NULL);
+    assert(memcmp(event->nsm_Name, "src/x", 6) == 0);
+    assert(afsplus_aros_packet_notify_return(ctx, current) == 1);
+    assert(delivered_count == 2 && delivered[1] == &request);
+    assert(afsplus_aros_packet_notify_take(ctx, &request) == current);
+    assert(event->nsm_Flags == NSMF_RESCAN && event->nsm_Length == 0);
+    assert(event->nsm_Name[0] == 0 && fail_allocations == 1);
+    fail_allocations = 0;
+
+    /* Old message stays readable, even when the same request is recycled. */
+    initialize_packet(&packet, ACTION_REMOVE_NOTIFY);
+    packet.dp_Arg1 = (SIPTR)&request;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res1 == DOSTRUE && !(request.nr_Flags & NRF_SUBTREE_ACTIVE));
+    request.nr_MsgCount = 0;
+    initialize_packet(&packet, ACTION_ADD_NOTIFY);
+    packet.dp_Arg1 = (SIPTR)&request;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res1 == DOSTRUE);
+    current = afsplus_aros_packet_notify_take(ctx, &request);
+    assert(current && current != &event->nsm_Message);
+    assert(afsplus_aros_packet_notify_return(ctx, &event->nsm_Message) == 0);
+    assert(event->nsm_Flags == NSMF_RESCAN && request.nr_MsgCount == 1);
+    packet_free(NULL, event, sizeof(*event));
+    assert(afsplus_aros_packet_notify_return(ctx, current) == 1);
+    assert(request.nr_MsgCount == 0);
+    assert(afsplus_aros_packet_destroy(ctx) == 0);
+    assert(request.nr_Handler == NULL && !(request.nr_Flags & NRF_SUBTREE_ACTIVE));
+
+    /* Classic WAIT_REPLY retains its layout and also needs no retry allocation. */
+    stub_groups = groups & ~AFSPLUS_AROS_GROUP_SUBTREE;
+    assert(afsplus_aros_packet_create(&config, &ctx) == 0);
+    initialize_packet(&packet, ACTION_ADD_NOTIFY);
+    packet.dp_Arg1 = (SIPTR)&request;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res2 == ERROR_ACTION_NOT_KNOWN);
+    request.nr_Flags = NRF_SEND_MESSAGE | NRF_WAIT_REPLY;
+    assert(afsplus_aros_packet_process(ctx, &packet) == 0);
+    assert(packet.dp_Res1 == DOSTRUE);
+    delivered_count = 0;
+    fail_allocations = 1;
+    current = afsplus_aros_packet_notify_take(ctx, &request);
+    assert(current && current->nm_ExecMessage.mn_Length == sizeof(*current));
+    assert(!afsplus_aros_packet_notify_take(ctx, &request));
+    assert(afsplus_aros_packet_notify_return(ctx, current) == 1);
+    assert(delivered_count == 1 && delivered[0] == &request);
+    assert(afsplus_aros_packet_notify_take(ctx, &request) == current);
+    assert(fail_allocations == 1 && request.nr_MsgCount == 1);
+    fail_allocations = 0;
+    assert(afsplus_aros_packet_destroy(ctx) == 0);
+    assert(afsplus_aros_packet_notify_return(NULL, current) == 0);
+    packet_free(NULL, current, sizeof(*current));
+    stub_groups = groups;
 }
 
 int main(void)
@@ -4260,6 +4381,7 @@ int main(void)
     dos64_packets(config, 0);
     snapshot_packets(config);
     blank_medium_format_packets(config);
+    subtree_packets(config);
     puts("afsplus packet stub: PASS");
     return 0;
 }

@@ -67,6 +67,9 @@ struct AfsplusArosNativeNotify {
     struct NotifyRequest *request;
     uint64_t watch;
     uint32_t fired;
+    /* WAIT_REPLY owns one reusable allocation, lent out until ReplyMsg. */
+    struct NotifyMessage *reserved;
+    uint32_t in_flight;
     struct AfsplusArosNativeNotify *next;
 };
 
@@ -1127,6 +1130,15 @@ int32_t afsplus_aros_packet_create(
     return 0;
 }
 
+static void free_notify_node(struct AfsplusArosPacketContext *context,
+    struct AfsplusArosNativeNotify *node)
+{
+    if (node->reserved != NULL && !node->in_flight)
+        context->free(context->callback_context, node->reserved,
+            node->reserved->nm_ExecMessage.mn_Length);
+    context->free(context->callback_context, node, sizeof(*node));
+}
+
 int32_t afsplus_aros_packet_destroy(
     struct AfsplusArosPacketContext *context)
 {
@@ -1170,9 +1182,12 @@ int32_t afsplus_aros_packet_destroy(
         /* EndNotify skips a request without a handler instead of sending a
          * packet to a port that is gone. */
         if (node->request != NULL)
+        {
             node->request->nr_Handler = NULL;
+            node->request->nr_Flags &= ~(NRF_MAGIC | NRF_SUBTREE_ACTIVE);
+        }
         (void)afsplus_aros_watch_remove(context->filesystem, node->watch);
-        context->free(context->callback_context, node, sizeof(*node));
+        free_notify_node(context, node);
     }
     {
         AfsplusArosPacketFree free_callback = context->free;
@@ -1182,18 +1197,101 @@ int32_t afsplus_aros_packet_destroy(
     return first_error;
 }
 
+static struct AfsplusArosNativeNotify *notify_node(
+    const struct AfsplusArosPacketContext *context,
+    const struct NotifyRequest *request)
+{
+    struct AfsplusArosNativeNotify *node;
+
+    if (context == NULL || request == NULL)
+        return NULL;
+    for (node = context->notifies; node != NULL; node = node->next)
+        if (node->request == request)
+            return node;
+    return NULL;
+}
+
 uint32_t afsplus_aros_packet_notify_registered(
     const struct AfsplusArosPacketContext *context,
     const struct NotifyRequest *request)
 {
-    const struct AfsplusArosNativeNotify *node;
+    return notify_node(context, request) != NULL;
+}
 
-    if (context == NULL || request == NULL)
+struct NotifyMessage *afsplus_aros_packet_notify_take(
+    struct AfsplusArosPacketContext *context, struct NotifyRequest *request)
+{
+    struct AfsplusArosNativeNotify *node = notify_node(context, request);
+    struct NotifyMessage *message;
+    size_t size = sizeof(*message);
+
+    if (node == NULL || !(request->nr_Flags & NRF_SEND_MESSAGE))
+        return NULL;
+    if (node->in_flight)
+    {
+        request->nr_Flags |= NRF_MAGIC;
+        return NULL;
+    }
+    message = node->reserved;
+    if (message != NULL)
+    {
+        node->in_flight = 1;
+        size = message->nm_ExecMessage.mn_Length;
+    }
+    else
+    {
+        message = context->allocate(context->callback_context, size);
+        if (message == NULL)
+            return NULL;
+    }
+    memset(message, 0, size);
+    message->nm_ExecMessage.mn_Length = (UWORD)size;
+    message->nm_Class = NOTIFY_CLASS;
+    message->nm_Code = NOTIFY_CODE;
+    message->nm_NReq = request;
+    message->nm_DoNotTouch = (uint32_t)node->watch;
+    message->nm_DoNotTouch2 = (uint32_t)(node->watch >> 32);
+    if (size == sizeof(struct NotifySubtreeMessage))
+    {
+        struct NotifySubtreeMessage *event = (struct NotifySubtreeMessage *)message;
+        uint32_t length = 0;
+
+        if ((request->nr_Flags & NRF_MAGIC) != 0
+            || afsplus_aros_subtree_path(context->filesystem, node->watch,
+                event->nsm_Name, sizeof(event->nsm_Name) - 1, &length) != 0
+            || length == 0 || length >= sizeof(event->nsm_Name))
+        {
+            event->nsm_Flags = NSMF_RESCAN;
+            event->nsm_Name[0] = 0;
+        }
+        else
+            event->nsm_Length = (UWORD)length;
+    }
+    request->nr_Flags &= ~NRF_MAGIC;
+    request->nr_MsgCount++;
+    return message;
+}
+
+uint32_t afsplus_aros_packet_notify_return(
+    struct AfsplusArosPacketContext *context, struct NotifyMessage *message)
+{
+    struct NotifyRequest *request = message->nm_NReq;
+    struct AfsplusArosNativeNotify *node = notify_node(context, request);
+
+    /* A reused request address does not identify a registration. Check the
+     * full monotonic watch identifier before touching application memory. */
+    if (node == NULL || (uint32_t)message->nm_DoNotTouch != (uint32_t)node->watch
+        || (uint32_t)message->nm_DoNotTouch2 != (uint32_t)(node->watch >> 32)
+        || (node->reserved != NULL && node->reserved != message))
         return 0;
-    for (node = context->notifies; node != NULL; node = node->next)
-        if (node->request == request)
-            return 1;
-    return 0;
+    if (request->nr_MsgCount > 0)
+        request->nr_MsgCount--;
+    if (node->reserved == NULL)
+        return 0;
+    node->in_flight = 0;
+    if (request->nr_Flags & NRF_MAGIC)
+        context->notify(context->callback_context, request);
+    return 1;
 }
 
 void afsplus_aros_packet_media_removed(struct AfsplusArosPacketContext *context)
@@ -1638,6 +1736,8 @@ static int32_t run_extension(struct AfsplusArosPacketContext *context,
             return error;
         }
         node->request = NULL;
+        node->reserved = NULL;
+        node->in_flight = 0;
         node->fired = 0;
         node->next = context->notifies;
         context->notifies = node;
@@ -3464,17 +3564,14 @@ int32_t afsplus_aros_packet_process(
             error = require_group(context, AFSPLUS_AROS_GROUP_NOTIFY);
         if (error == 0 && (request == NULL || request->nr_FullName == NULL))
             error = ERROR_REQUIRED_ARG_MISSING;
-        if (error == 0)
+        if (error == 0 && notify_node(context, request) != NULL)
+            error = ERROR_OBJECT_IN_USE;
+        if (error == 0 && (request->nr_Flags & NRF_SUBTREE))
         {
-            struct AfsplusArosNativeNotify *known;
-
-            for (known = context->notifies; known != NULL;
-                known = known->next)
-                if (known->request == request)
-                {
-                    error = ERROR_OBJECT_IN_USE;
-                    break;
-                }
+            error = require_group(context, AFSPLUS_AROS_GROUP_SUBTREE);
+            if ((request->nr_Flags & (NRF_SEND_MESSAGE | NRF_WAIT_REPLY
+                        | NRF_SEND_SIGNAL)) != (NRF_SEND_MESSAGE | NRF_WAIT_REPLY))
+                error = ERROR_BAD_NUMBER;
         }
         if (error == 0)
         {
@@ -3482,6 +3579,20 @@ int32_t afsplus_aros_packet_process(
                 sizeof(*node));
             if (node == NULL)
                 error = ERROR_NO_FREE_STORE;
+            else
+                memset(node, 0, sizeof(*node));
+        }
+        if (error == 0 && (request->nr_Flags & (NRF_SEND_MESSAGE
+                | NRF_WAIT_REPLY)) == (NRF_SEND_MESSAGE | NRF_WAIT_REPLY))
+        {
+            size_t size = (request->nr_Flags & NRF_SUBTREE)
+                ? sizeof(struct NotifySubtreeMessage) : sizeof(struct NotifyMessage);
+
+            node->reserved = context->allocate(context->callback_context, size);
+            if (node->reserved == NULL)
+                error = ERROR_NO_FREE_STORE;
+            else
+                node->reserved->nm_ExecMessage.mn_Length = (UWORD)size;
         }
         if (error == 0)
         {
@@ -3490,7 +3601,10 @@ int32_t afsplus_aros_packet_process(
                 (const uint8_t *)request->nr_FullName, length, &object);
             object_ready = error == 0;
         }
-        if (error == 0)
+        if (error == 0 && (request->nr_Flags & NRF_SUBTREE))
+            error = afsplus_aros_subtree_add(context->filesystem, object.id,
+                object.leaf, object.leaf_length, &node->watch);
+        else if (error == 0)
             error = afsplus_aros_watch_add(context->filesystem, object.id,
                 object.leaf, object.leaf_length, &node->watch);
         if (object_ready)
@@ -3498,8 +3612,7 @@ int32_t afsplus_aros_packet_process(
         if (error != 0)
         {
             if (node != NULL)
-                context->free(context->callback_context, node,
-                    sizeof(*node));
+                free_notify_node(context, node);
             break;
         }
         node->request = request;
@@ -3507,13 +3620,18 @@ int32_t afsplus_aros_packet_process(
         context->notifies = node;
         /* nr_MsgCount belongs to the requester and the delivery side. */
         request->nr_Handler = context->handler_port;
+        request->nr_Flags &= ~(NRF_SUBTREE_ACTIVE | NRF_MAGIC);
+        if (request->nr_Flags & NRF_SUBTREE)
+            request->nr_Flags |= NRF_SUBTREE_ACTIVE;
         result = DOSTRUE;
         if ((request->nr_Flags & NRF_NOTIFY_INITIAL) != 0)
         {
             uint64_t existing = 0;
 
-            /* Initial notification only for an object that exists. */
-            if (resolve_path_lock(context, 0,
+            /* Subtree registration already verified directory existence. */
+            if (request->nr_Flags & NRF_SUBTREE)
+                initial_notify = request;
+            else if (resolve_path_lock(context, 0,
                     (const uint8_t *)request->nr_FullName, length,
                     AFSPLUS_AROS_LOCK_SHARED, &existing) == 0)
             {
@@ -3536,10 +3654,10 @@ int32_t afsplus_aros_packet_process(
                 struct AfsplusArosNativeNotify *node = *link;
 
                 *link = node->next;
+                request->nr_Flags &= ~(NRF_SUBTREE_ACTIVE | NRF_MAGIC);
                 error = afsplus_aros_watch_remove(context->filesystem,
                     node->watch);
-                context->free(context->callback_context, node,
-                    sizeof(*node));
+                free_notify_node(context, node);
                 break;
             }
         if (error == 0)

@@ -443,10 +443,7 @@ static void packet_free(void *context, void *allocation, size_t size)
         FreeMem(allocation, (ULONG)size);
 }
 
-/* Delivers one change notification as the AROS FAT handler does: a signal,
- * or a NotifyMessage unless NRF_WAIT_REPLY holds it back while an earlier one
- * is unreplied. A message that cannot be allocated is dropped; the watch
- * fires again on the next change. */
+/* The packet layer owns WAIT_REPLY storage and coalescing. */
 static void packet_notify(void *context, struct NotifyRequest *request)
 {
     struct AfsplusArosHandler *handler = context;
@@ -461,25 +458,10 @@ static void packet_notify(void *context, struct NotifyRequest *request)
                 1UL << request->nr_stuff.nr_Signal.nr_SignalNum);
         return;
     }
-    if ((request->nr_Flags & NRF_SEND_MESSAGE) == 0)
-        return;
-    if ((request->nr_Flags & NRF_WAIT_REPLY) != 0
-        && request->nr_MsgCount > 0)
-    {
-        /* The change is not dropped: it is owed, and sent when the
-         * outstanding message comes back (the AROS RAM handler's rule). */
-        request->nr_Flags |= NRF_MAGIC;
-        return;
-    }
-    message = AllocMem(sizeof(*message), MEMF_PUBLIC | MEMF_CLEAR);
+    message = afsplus_aros_packet_notify_take(handler->packets, request);
     if (message == NULL)
         return;
     message->nm_ExecMessage.mn_ReplyPort = handler->notify_port;
-    message->nm_ExecMessage.mn_Length = sizeof(*message);
-    message->nm_Class = NOTIFY_CLASS;
-    message->nm_Code = NOTIFY_CODE;
-    message->nm_NReq = request;
-    request->nr_MsgCount++;
     handler->notify_outstanding++;
     PutMsg(request->nr_stuff.nr_Msg.nr_Port, &message->nm_ExecMessage);
 }
@@ -504,21 +486,10 @@ static void collect_notify_replies(struct AfsplusArosHandler *handler)
             ReplyMsg(&message->nm_ExecMessage);
             continue;
         }
-        struct NotifyRequest *request = message->nm_NReq;
-        uint32_t registered = afsplus_aros_packet_notify_registered(
-            handler->packets, request);
-
-        if (registered && request->nr_MsgCount > 0)
-            request->nr_MsgCount--;
         if (handler->notify_outstanding > 0)
             handler->notify_outstanding--;
-        FreeMem(message, sizeof(*message));
-        /* A change that arrived while this message was out is sent now. */
-        if (registered && (request->nr_Flags & NRF_MAGIC) != 0)
-        {
-            request->nr_Flags &= ~NRF_MAGIC;
-            packet_notify(handler, request);
-        }
+        if (!afsplus_aros_packet_notify_return(handler->packets, message))
+            FreeMem(message, message->nm_ExecMessage.mn_Length);
     }
 }
 
@@ -1474,7 +1445,7 @@ static void cleanup_handler(struct AfsplusArosHandler *handler)
      * Refusing to die for it would make the volume undismountable, and
      * deleting the port would let a late ReplyMsg write into freed memory.
      * So the port, its signal bit and the message are left behind on
-     * purpose in that case; they cost a few dozen bytes once. */
+     * purpose in that case, including any inline subtree paths. */
     collect_notify_replies(handler);
     if (handler->notify_port != NULL)
     {
