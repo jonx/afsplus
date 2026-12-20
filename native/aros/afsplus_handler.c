@@ -31,6 +31,7 @@
 #include <proto/dos.h>
 #include <proto/exec.h>
 #include <proto/locale.h>
+#include <proto/timer.h>
 #include <proto/execlock.h>
 #include <resources/execlock.h>
 #include <aros/types/spinlock_s.h>
@@ -103,11 +104,11 @@ struct AfsplusArosHandler {
      * them are still out. The port must outlive every one of them. */
     struct MsgPort *notify_port;
     uint32_t notify_outstanding;
-    /* timer.device, open only to time waiting record locks. Without it the
-     * packet layer gets no complete callback and such locks never wait. */
+    /* One timer for record locks, delayed commits and precise timestamps.
+     * Keep its base separate from the possibly outstanding request. */
+    struct Device *timer_base;
     struct MsgPort *timer_port;
     struct timerequest *timer_request;
-    uint32_t timer_open;
     uint32_t timer_pending;
     /* Delayed commit (ADR-121): the longest a change waits, 0 for SYNC,
      * whether the Control string named it, whether the library delays, and
@@ -280,7 +281,7 @@ static void open_wait_timer(struct AfsplusArosHandler *handler)
         && OpenDevice((CONST_STRPTR)"timer.device", UNIT_VBLANK,
             (struct IORequest *)handler->timer_request, 0) == 0)
     {
-        handler->timer_open = 1;
+        handler->timer_base = handler->timer_request->tr_node.io_Device;
         return;
     }
     if (handler->timer_request != NULL)
@@ -302,9 +303,9 @@ static void close_wait_timer(struct AfsplusArosHandler *handler)
         WaitIO((struct IORequest *)handler->timer_request);
         handler->timer_pending = 0;
     }
-    if (handler->timer_open)
+    if (handler->timer_base != NULL)
         CloseDevice((struct IORequest *)handler->timer_request);
-    handler->timer_open = 0;
+    handler->timer_base = NULL;
     DeleteIORequest((struct IORequest *)handler->timer_request);
     handler->timer_request = NULL;
     DeleteMsgPort(handler->timer_port);
@@ -320,7 +321,7 @@ static void run_wait_timer(struct AfsplusArosHandler *handler)
 {
     struct ExecBase *SysBase = handler->SysBase;
 
-    if (!handler->timer_open)
+    if (handler->timer_base == NULL)
         return;
     if (handler->timer_pending
         && CheckIO((struct IORequest *)handler->timer_request) != NULL)
@@ -409,7 +410,7 @@ static void retry_commit_policy(struct AfsplusArosHandler *handler)
         return;
     handler->commit_retry_packets = 0;
     open_wait_timer(handler);
-    if (!handler->timer_open)
+    if (handler->timer_base == NULL)
         return;
     /* Everything that waits on the clock takes it at this one moment: the
      * delayed commit below, and the record locks the packet layer parks. */
@@ -548,6 +549,22 @@ static int32_t packet_now(void *context, int64_t *unix_seconds,
 
     if (unix_seconds == NULL || nanoseconds == NULL)
         return ERROR_BAD_NUMBER;
+    /* DOS DateStamp splits this same local clock into 50 Hz ticks.
+     * Keep the fraction for STAT_ID. Classic DOS reports round on export.
+     * Early mounts can still operate before timer.device opens. */
+    if (handler->timer_base != NULL)
+    {
+        struct Device *TimerBase = handler->timer_base;
+        struct timeval tv;
+
+        GetSysTime(&tv);
+        if (tv.tv_micro >= UINT32_C(1000000))
+            return ERROR_BAD_NUMBER;
+        *unix_seconds = (int64_t)tv.tv_secs + AFSPLUS_UNIX_TO_AMIGA_EPOCH
+            + (int64_t)packet_minutes_west(handler) * AFSPLUS_SECONDS_PER_MINUTE;
+        *nanoseconds = (uint32_t)tv.tv_micro * UINT32_C(1000);
+        return 0;
+    }
     DateStamp(&stamp);
     if (stamp.ds_Days < 0 || stamp.ds_Minute < 0 || stamp.ds_Tick < 0)
         return ERROR_BAD_NUMBER;
@@ -1318,7 +1335,7 @@ static int32_t packet_format(void *context, const uint8_t *name,
     }
     else if (handler->commit_seconds != 0)
     {
-        if (handler->timer_open)
+        if (handler->timer_base != NULL)
         {
             int32_t policy = apply_commit_policy(handler);
             if (error == 0 && (policy != ERROR_ACTION_NOT_KNOWN
@@ -1385,7 +1402,7 @@ static int32_t setup_filesystem(struct AfsplusArosHandler *handler)
     if (handler->trace_capacity != 0)
         packet_config.trace_take = packet_trace_take;
     open_wait_timer(handler);
-    if (handler->timer_open)
+    if (handler->timer_base != NULL)
         packet_config.complete = packet_complete;
     /* Delayed commit needs the timer that wakes the handler to commit. A
      * mount that has no timer yet stays SYNC, which is right and only
@@ -1397,7 +1414,7 @@ static int32_t setup_filesystem(struct AfsplusArosHandler *handler)
     set_startup_stage(handler, "commit-policy");
     if (handler->filesystem != NULL && handler->commit_seconds != 0)
     {
-        if (!handler->timer_open)
+        if (handler->timer_base == NULL)
         {
             if (handler->commit_named)
                 return ERROR_NO_FREE_STORE;
@@ -1882,7 +1899,7 @@ static LONG handler_main(struct ExecBase *SysBase, struct DosPacket **death,
         afsplus_aros_startup_trace(SysBase, UINT32_C(0x30200004));
         Wait((1UL << port->mp_SigBit)
             | (1UL << state->notify_port->mp_SigBit)
-            | (state->timer_open
+            | (state->timer_base != NULL
                 ? 1UL << state->timer_port->mp_SigBit : 0));
         afsplus_aros_startup_trace(SysBase, UINT32_C(0x30200005));
         collect_notify_replies(state);
