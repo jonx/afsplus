@@ -513,6 +513,9 @@ int32_t afsplus_aros_examine_lock(struct AfsplusAros *filesystem,
 int32_t afsplus_aros_examine_file(struct AfsplusAros *filesystem,
     uint64_t file, struct AfsplusArosFileInfo *output,
     uint8_t *name, uint32_t name_capacity);
+/* The cursor skips entries whose encoded name exceeds name_capacity.
+ * ExNext supplies the FIB payload (107 bytes), ExAll the full component
+ * (255 bytes). A buffer below the configured minimum fails before reading. */
 int32_t afsplus_aros_examine_next(struct AfsplusAros *filesystem,
     uint64_t lock, struct AfsplusArosFileInfo *output,
     uint8_t *name, uint32_t name_capacity);

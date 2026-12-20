@@ -472,6 +472,16 @@ reconciles. The mount flag
 strict policy instead, where such a write is refused and nothing changes. Rename and hard link keep the object and
 therefore its security metadata.
 
+`ExAll` returns the complete name, up to 255 bytes, including when a batch
+ends just before that entry. A classic `FileInfoBlock` can hold only 107 name
+bytes after the length byte. `ExNext` skips longer entries and continues with
+the next name that fits. This also applies when DOS emulates a filtered
+`ExAll` through `ExNext`. Programs that need every name should request an
+unfiltered `ExAll` and filter the results themselves. Locks and open handles
+keep the full spelling. Direct `Examine` and `ExamineFH` still report
+`ERROR_OBJECT_TOO_LARGE` for a name that cannot fit. Truncating it could
+direct a later operation to a different file.
+
 `ACTION_EXAMINE_ALL` packs as many entries as fit the caller's buffer at the
 requested detail level. An entry read from the filesystem that does not fit
 stays with the lock and is returned first by the next call, so a small buffer

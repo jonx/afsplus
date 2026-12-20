@@ -36,6 +36,7 @@ static uint64_t created_lock_id;
 /* Negative: examine_next yields "entry" forever (the single-entry cases).
  * Otherwise a directory of that many entries named e0, e1, ... */
 static int32_t stub_directory_size = -1;
+static int32_t stub_long_entry = -1;
 static uint32_t stub_directory_wide;
 static uint64_t stub_info_size = UINT64_C(0x100000002);
 static uint64_t stub_info_blocks = UINT64_C(0x100000003);
@@ -469,6 +470,8 @@ int32_t afsplus_aros_examine_next(struct AfsplusAros *filesystem,
 {
     assert(filesystem == STUB_FILESYSTEM);
     assert(lock != 0);
+    assert(name_capacity == MAXFILENAMELENGTH - 1
+        || name_capacity == AFSPLUS_EXT_NAME_MAX);
     if (stub_directory_size >= 0)
     {
         int32_t error;
@@ -484,6 +487,13 @@ int32_t afsplus_aros_examine_next(struct AfsplusAros *filesystem,
         name[0] = 'e';
         name[1] = (uint8_t)('0' + stub_directory_at);
         output->name_length = 2;
+        if (stub_directory_at == stub_long_entry)
+        {
+            if (name_capacity < 255)
+                return ERROR_OBJECT_TOO_LARGE;
+            memset(name, 'x', 255);
+            output->name_length = 255;
+        }
         /* ExNext reports fib_DirEntryType from directory_entry_type, and
          * ExAll must agree with it; the two fields differ on purpose. */
         output->directory_entry_type = ST_LINKFILE;
@@ -3269,6 +3279,39 @@ int main(void)
         assert(afsplus_aros_packet_process(context, &packet) == 0);
         assert(packet.dp_Res1 == DOSTRUE && rewind_count == rewinds + 1);
         stub_directory_size = -1;
+    }
+
+    /* The ExAll pending slot owns the entire name across an undersized
+     * retry, even when that name cannot be represented in a DOS FIB. */
+    {
+        union { uint8_t bytes[512]; void *align; } buffer;
+        struct ExAllControl control;
+        struct ExAllData *entry;
+
+        stub_directory_size = 3;
+        stub_long_entry = 1;
+        memset(&control, 0, sizeof(control));
+        initialize_packet(&packet, ACTION_EXAMINE_ALL);
+        packet.dp_Arg1 = (SIPTR)root;
+        packet.dp_Arg2 = (SIPTR)buffer.bytes;
+        packet.dp_Arg3 = 128;
+        packet.dp_Arg4 = ED_DATE;
+        packet.dp_Arg5 = (SIPTR)&control;
+        assert(afsplus_aros_packet_process(context, &packet) == 0);
+        assert(packet.dp_Res1 == DOSTRUE && control.eac_Entries == 1);
+        entry = (struct ExAllData *)buffer.bytes;
+        assert(strcmp((char *)entry->ed_Name, "e0") == 0);
+        assert(afsplus_aros_packet_process(context, &packet) == 0);
+        assert(packet.dp_Res2 == ERROR_BUFFER_OVERFLOW && control.eac_Entries == 0);
+        packet.dp_Arg3 = sizeof(buffer.bytes);
+        assert(afsplus_aros_packet_process(context, &packet) == 0);
+        assert(packet.dp_Res2 == ERROR_NO_MORE_ENTRIES && control.eac_Entries == 2);
+        assert(strlen((char *)entry->ed_Name) == 255 && entry->ed_Name[254] == 'x');
+        assert(entry->ed_Size == 11 && entry->ed_Next != NULL);
+        assert(strcmp((char *)entry->ed_Next->ed_Name, "e2") == 0);
+        assert(entry->ed_Next->ed_Next == NULL);
+        stub_directory_size = -1;
+        stub_long_entry = -1;
     }
 
     /* C2: OpenFromLock consumes the lock wrapper; ChangeMode maps DOS modes. */
