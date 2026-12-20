@@ -193,3 +193,31 @@ fn lookup_and_stat_by_id_are_stable_across_rename_and_do_not_follow_links() {
     );
     adapter.free_lock(drawer).unwrap();
 }
+
+#[test]
+fn dos_walks_resume_after_changes_inside_a_delayed_window() {
+    let mut fs = adapter(2);
+    fs.set_durability(afsplus_vfs::Durability::DELAYED).unwrap();
+    for name in [b"b", b"d", b"f"] {
+        create(&mut fs, name);
+    }
+    let root = fs.locate(None, b"", LockAccess::Shared).unwrap();
+    let walk = fs.open_enumerator(Some(root)).unwrap();
+    assert_eq!(fs.examine_next(root).unwrap().name, b"b");
+    assert_eq!(page_names(&mut fs, walk, 1), (vec!["b".into()], false));
+    fs.delete_object(None, b"d", timestamp(2)).unwrap();
+    create(&mut fs, b"a");
+    create(&mut fs, b"e");
+    assert_eq!(fs.examine_next(root).unwrap().name, b"e");
+    assert_eq!(
+        page_names(&mut fs, walk, 2),
+        (vec!["e".into(), "f".into()], true)
+    );
+    // A checkpoint retires the in-memory listing. Removing an earlier
+    // entry shifts the ordinal, but the committed walk still resumes at f.
+    fs.delete_object(None, b"a", timestamp(3)).unwrap();
+    fs.flush().unwrap();
+    assert_eq!(fs.examine_next(root).unwrap().name, b"f");
+    fs.close_enumerator(walk).unwrap();
+    fs.free_lock(root).unwrap();
+}

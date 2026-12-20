@@ -477,7 +477,10 @@ pub const WINDOW_LISTING_MAX: usize = 1_024;
 /// A listing begun while the window changed its directory.
 enum WindowListing {
     /// The directory as it was at the rewind, in key order.
-    Entries(Vec<DirEntry>),
+    Entries {
+        entries: Vec<DirEntry>,
+        revision: (u64, u32),
+    },
     /// The pass reached its end, of this many entries, and gave its list
     /// back.
     Done(u64),
@@ -1489,6 +1492,29 @@ impl<D: BlockDevice> Vfs<D> {
         cookie: u64,
         max_entries: usize,
     ) -> Result<DirectoryPage, VfsError> {
+        self.read_directory_page(handle, cookie, max_entries, false)
+    }
+
+    /// Continue after the last returned name, including edits that have
+    /// not reached a checkpoint yet. Use this for a sequential walk whose
+    /// caller may edit the directory between pages. Ordinary read_directory
+    /// retains its original view of a listing made in the open window.
+    pub fn read_live_directory(
+        &mut self,
+        handle: Handle,
+        cookie: u64,
+        max_entries: usize,
+    ) -> Result<DirectoryPage, VfsError> {
+        self.read_directory_page(handle, cookie, max_entries, true)
+    }
+
+    fn read_directory_page(
+        &mut self,
+        handle: Handle,
+        mut cookie: u64,
+        max_entries: usize,
+        live: bool,
+    ) -> Result<DirectoryPage, VfsError> {
         let (object_id, generation) = match self.handles.get(&handle).copied() {
             Some(OpenHandle::Directory {
                 object_id,
@@ -1504,6 +1530,14 @@ impl<D: BlockDevice> Vfs<D> {
         // before it.
         if cookie == 0 {
             self.directory_resume.remove(&handle);
+        }
+        let revision = (self.volume.generation(), self.window_changes);
+        let refresh = live
+            && matches!(
+                self.window_listings.get(&handle),
+                Some(WindowListing::Entries { revision: old, .. }) if *old != revision
+            );
+        if cookie == 0 || refresh {
             // A directory whose entries wait in the window is listed as the
             // window leaves it, from a list made here: a commit for every
             // listing of a directory just written to was a checkpoint and a
@@ -1514,8 +1548,12 @@ impl<D: BlockDevice> Vfs<D> {
                 .window_directory_entries(object_id, WINDOW_LISTING_MAX)?
             {
                 Some(entries) => {
+                    if let Some(last) = self.directory_resume.get(&handle) {
+                        let key = comparison_key(self.volume.ident(), last)?;
+                        cookie = entries.partition_point(|entry| entry.key <= key) as u64;
+                    }
                     self.window_listings
-                        .insert(handle, WindowListing::Entries(entries));
+                        .insert(handle, WindowListing::Entries { entries, revision });
                 }
                 None => {
                     self.window_listings.remove(&handle);
@@ -1523,7 +1561,7 @@ impl<D: BlockDevice> Vfs<D> {
             }
         }
         match self.window_listings.get(&handle) {
-            Some(WindowListing::Entries(_)) => {
+            Some(WindowListing::Entries { .. }) => {
                 return self.read_window_listing(handle, cookie, max_entries);
             }
             // The pass is over; the caller asks once more and is told so.
@@ -1642,7 +1680,8 @@ impl<D: BlockDevice> Vfs<D> {
     ) -> Result<DirectoryPage, VfsError> {
         let mut at = cookie;
         loop {
-            let Some(WindowListing::Entries(entries)) = self.window_listings.get(&handle) else {
+            let Some(WindowListing::Entries { entries, .. }) = self.window_listings.get(&handle)
+            else {
                 return Err(VfsError::Stale);
             };
             let total = entries.len() as u64;

@@ -158,3 +158,29 @@ fn a_large_directory_is_committed_and_listed_from_its_tree() {
         "a directory this large is listed after a commit"
     );
 }
+
+#[test]
+fn live_resume_uses_the_volume_key_without_flushing_or_moving_a_snapshot() {
+    let mut vfs = delayed();
+    vfs.create_file(OBJECT_ROOT, "Beta", at(1)).unwrap();
+    vfs.create_file(OBJECT_ROOT, "delta", at(1)).unwrap();
+    let live = vfs.open_directory(OBJECT_ROOT).unwrap();
+    let fixed = vfs.open_directory(OBJECT_ROOT).unwrap();
+    let first = vfs.read_live_directory(live, 0, 1).unwrap();
+    assert_eq!(first, vfs.read_directory(fixed, 0, 1).unwrap());
+    assert_eq!(first.entries[0].name, b"Beta");
+    let generation = vfs.generation();
+    vfs.unlink_file(OBJECT_ROOT, "delta", at(2)).unwrap();
+    vfs.create_file(OBJECT_ROOT, "alpha", at(3)).unwrap();
+    vfs.create_file(OBJECT_ROOT, "Charlie", at(4)).unwrap();
+    let next = vfs.read_live_directory(live, first.next_cookie, 8).unwrap();
+    assert!(next.eof);
+    assert_eq!(next.entries.len(), 1);
+    assert_eq!(next.entries[0].name, b"Charlie");
+    let original = vfs.read_directory(fixed, first.next_cookie, 8).unwrap();
+    assert_eq!(original.entries[0].name, b"delta");
+    assert_eq!(generation, vfs.generation());
+    assert!(vfs.changes_pending());
+    vfs.close(live).unwrap();
+    vfs.close(fixed).unwrap();
+}

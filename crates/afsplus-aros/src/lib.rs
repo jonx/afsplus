@@ -1319,7 +1319,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
                 eof: true,
             });
         }
-        let page = match self.vfs.read_directory(directory, cookie, limit) {
+        let page = match self.vfs.read_live_directory(directory, cookie, limit) {
             Err(VfsError::Stale) => {
                 let resumed = match self
                     .vfs
@@ -1332,7 +1332,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                self.vfs.read_directory(directory, resumed, limit)?
+                self.vfs.read_live_directory(directory, resumed, limit)?
             }
             other => other?,
         };
@@ -2116,7 +2116,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
         // last when a commit invalidates the cursor, so this walk no longer
         // carries a rule of its own; it was the only implementation of it
         // until the FUSE root proved every adapter needs the same one.
-        let page = self.vfs.read_directory(handle, cookie, 1)?;
+        let page = self.vfs.read_live_directory(handle, cookie, 1)?;
         let Some(entry) = page.entries.into_iter().next() else {
             return Err(ArosError::NoMoreEntries);
         };
