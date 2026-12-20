@@ -406,10 +406,9 @@ struct PendingBatch {
     /// later change or a delete in the same window releases them; the
     /// committed chain they replace was retired when they were staged.
     staged_attribute_chains: BTreeMap<u64, Vec<u64>>,
-    /// Directories whose modification time a caller set in this window
-    /// after their last entry change: materialization keeps the staged
-    /// times instead of stamping the commit time.
-    dir_times_set: BTreeSet<u64>,
+    /// Directories whose staged metadata already incorporates earlier
+    /// entry changes. A later entry change takes precedence again.
+    dir_metadata_set: BTreeSet<u64>,
     next_object_id: u64,
 }
 
@@ -5762,7 +5761,7 @@ impl<D: BlockDevice> Volume<D> {
             sacrificed: Vec::new(),
             uses_emergency_headroom: false,
             staged_attribute_chains: BTreeMap::new(),
-            dir_times_set: BTreeSet::new(),
+            dir_metadata_set: BTreeSet::new(),
             next_object_id: self.checkpoint.next_object_id,
         };
         let mut results = Vec::with_capacity(ops.len());
@@ -6120,6 +6119,7 @@ impl<D: BlockDevice> Volume<D> {
                 data_blocks: new_blocks,
                 modified: now,
                 changed: now,
+                protection: archive_cleared(record.protection),
                 content_generation: window.generation,
                 ..record
             }),
@@ -6229,6 +6229,7 @@ impl<D: BlockDevice> Volume<D> {
                 data_blocks: new_blocks,
                 modified: now,
                 changed: now,
+                protection: archive_cleared(record.protection),
                 content_generation: window.generation,
                 ..record
             }),
@@ -7162,7 +7163,7 @@ impl<D: BlockDevice> Volume<D> {
         // changes staged in it so materialization does not walk it.
         pending.dir_changes.remove(&victim_id);
         pending.dir_timestamps.remove(&victim_id);
-        pending.dir_times_set.remove(&victim_id);
+        pending.dir_metadata_set.remove(&victim_id);
         if created_here {
             pending.created_directories.remove(&victim_id);
             pending.records.remove(&victim_id);
@@ -7452,7 +7453,7 @@ impl<D: BlockDevice> Volume<D> {
                 sacrificed: Vec::new(),
                 uses_emergency_headroom: false,
                 staged_attribute_chains: BTreeMap::new(),
-                dir_times_set: BTreeSet::new(),
+                dir_metadata_set: BTreeSet::new(),
                 next_object_id: self.checkpoint.next_object_id,
             },
             generation,
@@ -8384,7 +8385,7 @@ impl<D: BlockDevice> Volume<D> {
             sacrificed: Vec::new(),
             uses_emergency_headroom: false,
             staged_attribute_chains: BTreeMap::new(),
-            dir_times_set: BTreeSet::new(),
+            dir_metadata_set: BTreeSet::new(),
             next_object_id: self.checkpoint.next_object_id,
         };
         let records = scanned.records;
@@ -8784,19 +8785,21 @@ impl<D: BlockDevice> Volume<D> {
             if !is_new {
                 self.note_committed_record(&mut pending, dir_id)?;
             }
-            // A modification time a caller set after the last entry change
-            // stands; otherwise the directory takes the time of that change.
-            let (modified, changed) = match pending.dir_timestamps.remove(&dir_id) {
-                Some(timestamp) => (timestamp, timestamp),
-                None if pending.dir_times_set.contains(&dir_id) => (base.modified, base.changed),
-                None => (now, now),
+            // A later metadata edit already saw the entry change. Preserve
+            // its dates and archive bit until another entry changes.
+            let (modified, changed, protection) = match pending.dir_timestamps.remove(&dir_id) {
+                Some(timestamp) => (timestamp, timestamp, archive_cleared(base.protection)),
+                None if pending.dir_metadata_set.contains(&dir_id) => {
+                    (base.modified, base.changed, base.protection)
+                }
+                None => (now, now, archive_cleared(base.protection)),
             };
             pending.records.insert(
                 dir_id,
                 Some(ObjectRecord {
                     modified,
                     changed,
-                    protection: archive_cleared(base.protection),
+                    protection,
                     content_generation: generation,
                     data_root: mutation.root_lba,
                     ..base

@@ -278,3 +278,47 @@ fn a_new_object_starts_without_the_bit() {
         );
     });
 }
+
+#[test]
+fn edits_before_the_creating_window_commits_clear_archive() {
+    let mut vfs = mounted(true);
+    let mut ids = Vec::new();
+    for (name, offset) in [("append", 4), ("overwrite", 1), ("truncate", 0)] {
+        let id = vfs.create_file(OBJECT_ROOT, name, at(1)).unwrap();
+        write(&mut vfs, id, 0, b"abcd", at(2));
+        let script = 1 << 6;
+        vfs.set_protection(id, PROTECTION_ARCHIVE | script, at(3))
+            .unwrap();
+        assert!(archived(&mut vfs, id));
+        if offset == 0 {
+            let handle = vfs.open_file(id, AccessMode::WriteOnly).unwrap();
+            vfs.truncate(handle, 2, at(4)).unwrap();
+            vfs.close(handle).unwrap();
+        } else {
+            write(&mut vfs, id, offset, b"x", at(4));
+        }
+        assert_eq!(vfs.stat(id).unwrap().protection as u32, script, "{name}");
+        ids.push(id);
+    }
+    assert_eq!(archived_after_remount(vfs, &ids), [false; 3]);
+}
+
+#[test]
+fn the_last_directory_edit_decides_archive_before_and_after_commit() {
+    let mut vfs = mounted(true);
+    let restored = vfs
+        .create_directory(OBJECT_ROOT, "restored", at(1))
+        .unwrap();
+    let changed = vfs.create_directory(OBJECT_ROOT, "changed", at(1)).unwrap();
+    for dir in [restored, changed] {
+        vfs.create_file(dir, "note", at(2)).unwrap();
+        mark_archived(&mut vfs, dir, at(3));
+        assert_eq!(vfs.stat(dir).unwrap().modified, at(2));
+    }
+    vfs.unlink_file(changed, "note", at(4)).unwrap();
+    assert!(!archived(&mut vfs, changed));
+    assert_eq!(
+        archived_after_remount(vfs, &[restored, changed]),
+        [true, false]
+    );
+}

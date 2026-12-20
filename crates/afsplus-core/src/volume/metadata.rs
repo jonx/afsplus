@@ -279,7 +279,7 @@ impl<D: BlockDevice> Volume<D> {
         self.trace_api(
             crate::flight::ApiMethod::WindowSetObjectProtection,
             |volume| {
-                volume.window_edit_record(object_id, now, false, |volume, record| {
+                volume.window_edit_record(object_id, now, |volume, record| {
                     if record.protection == protection {
                         return Ok(false);
                     }
@@ -299,7 +299,7 @@ impl<D: BlockDevice> Volume<D> {
         now: Timespec,
     ) -> Result<(), CoreError> {
         self.trace_api(crate::flight::ApiMethod::WindowSetObjectOwner, |volume| {
-            volume.window_edit_record(object_id, now, false, |_, record| {
+            volume.window_edit_record(object_id, now, |_, record| {
                 if record.owner_uid == owner_uid && record.owner_gid == owner_gid {
                     return Ok(false);
                 }
@@ -319,7 +319,7 @@ impl<D: BlockDevice> Volume<D> {
     ) -> Result<(), CoreError> {
         self.trace_api(crate::flight::ApiMethod::WindowSetObjectTimes, |volume| {
             validate_time(modified)?;
-            volume.window_edit_record(object_id, now, true, |_, record| {
+            volume.window_edit_record(object_id, now, |_, record| {
                 if record.modified == modified {
                     return Ok(false);
                 }
@@ -339,7 +339,7 @@ impl<D: BlockDevice> Volume<D> {
         self.trace_api(crate::flight::ApiMethod::WindowSetObjectComment, |volume| {
             let comment = afsplus_format::object::Comment::new(comment)
                 .map_err(|_| CoreError::InvalidMetadata("object comment out of range"))?;
-            volume.window_edit_record(object_id, now, false, |_, record| {
+            volume.window_edit_record(object_id, now, |_, record| {
                 if record.comment == comment {
                     return Ok(false);
                 }
@@ -364,7 +364,6 @@ impl<D: BlockDevice> Volume<D> {
         &mut self,
         object_id: u64,
         now: Timespec,
-        sets_time: bool,
         edit: impl FnOnce(&Self, &mut ObjectRecord) -> Result<bool, CoreError>,
     ) -> Result<(), CoreError> {
         validate_time(now)?;
@@ -378,13 +377,15 @@ impl<D: BlockDevice> Volume<D> {
                 return Ok(());
             }
             record.changed = now;
-            if sets_time && record.object_type == ObjectType::Directory {
-                // The staged time must outlast the entry changes before it,
-                // which materialization would otherwise stamp over it.
+            let directory = record.object_type == ObjectType::Directory;
+            self.window_stage_record(&mut window, record)?;
+            if directory {
+                // window_editable_record already applied the earlier entry
+                // changes. Applying them again would undo SetProtection.
                 window.pending.dir_timestamps.remove(&object_id);
-                window.pending.dir_times_set.insert(object_id);
+                window.pending.dir_metadata_set.insert(object_id);
             }
-            self.window_stage_record(&mut window, record)
+            Ok(())
         })();
         self.window = Some(window);
         result
