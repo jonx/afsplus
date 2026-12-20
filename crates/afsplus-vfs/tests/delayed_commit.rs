@@ -564,3 +564,39 @@ fn a_failed_idle_reclaim_step_is_retried() {
         "the backlog was abandoned after a transient fault: {stuck} -> {left}"
     );
 }
+
+#[test]
+fn sparse_growth_of_a_pending_create_never_buffers_the_logical_size() {
+    const AT: u64 = (1 << 32) + 4096;
+    for truncate in [false, true] {
+        let mut vfs = delayed(formatted());
+        let id = vfs.create_file(OBJECT_ROOT, "sparse", ms(0)).unwrap();
+        let handle = vfs.open_file(id, AccessMode::ReadWrite).unwrap();
+        vfs.write(handle, 0, b"head", ms(1)).unwrap();
+        let generation = vfs.generation();
+        if truncate {
+            vfs.truncate(handle, AT + 4, ms(2)).unwrap();
+        } else {
+            assert_eq!(vfs.write(handle, AT, b"tail", ms(2)).unwrap(), 4);
+        }
+        assert!(vfs.generation() > generation);
+        vfs.fsync(handle).unwrap();
+        vfs.close(handle).unwrap();
+        let mut vfs = remount(vfs);
+        let id = vfs.lookup(OBJECT_ROOT, "sparse").unwrap();
+        let stat = vfs.stat(id).unwrap();
+        assert_eq!(stat.size, AT + 4);
+        assert!(stat.allocated_size <= 8192);
+        let handle = vfs.open_file(id, AccessMode::ReadOnly).unwrap();
+        let mut bytes = [0xff; 8];
+        assert_eq!(vfs.read(handle, 0, &mut bytes).unwrap(), 8);
+        assert_eq!(&bytes, b"head\0\0\0\0");
+        assert_eq!(vfs.read(handle, AT - 4, &mut bytes).unwrap(), 8);
+        if truncate {
+            assert_eq!(bytes, [0; 8]);
+        } else {
+            assert_eq!(&bytes, b"\0\0\0\0tail");
+        }
+        vfs.close(handle).unwrap();
+    }
+}

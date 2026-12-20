@@ -6138,6 +6138,7 @@ impl<D: BlockDevice> Volume<D> {
         &mut self,
         window: &mut OpenWindow,
         object_id: u64,
+        requested_end: u64,
         now: Timespec,
         change: impl FnOnce(&mut Vec<u8>) -> Result<(), CoreError>,
     ) -> Result<bool, (bool, CoreError)> {
@@ -6152,6 +6153,15 @@ impl<D: BlockDevice> Volume<D> {
                 ))
             }
         };
+        // Both the readback and the edit use a dense buffer. Refuse before
+        // allocating or converting to usize, including on an empty first
+        // write. VFS checkpoints the create and retries with sparse extents.
+        if requested_end.max(record.size_bytes) > WINDOW_CREATED_REWRITE_MAX {
+            return Err((
+                false,
+                CoreError::PrototypeLimit("created file past the window rewrite bound"),
+            ));
+        }
         let mut bytes = vec![0u8; record.size_bytes as usize];
         let mut block = vec![0u8; block_size as usize];
         for index in 0..old_blocks {
@@ -6167,12 +6177,6 @@ impl<D: BlockDevice> Volume<D> {
         }
         change(&mut bytes).map_err(|error| (false, error))?;
         let new_size = bytes.len() as u64;
-        if new_size > WINDOW_CREATED_REWRITE_MAX {
-            return Err((
-                false,
-                CoreError::PrototypeLimit("created file past the window rewrite bound"),
-            ));
-        }
         let new_blocks = new_size.div_ceil(block_size);
         let new_start = if new_blocks > 0 {
             window
@@ -7610,16 +7614,17 @@ impl<D: BlockDevice> Volume<D> {
                 Err(failure) => return self.finish_created_rewrite(window, Err(failure)),
                 Ok(false) => {}
             }
-            let result = self.rewrite_created_file(&mut window, object_id, now, |bytes| {
-                let start = usize::try_from(offset)
-                    .map_err(|_| CoreError::PrototypeLimit("write offset is too large"))?;
-                let end = start + content.len();
-                if bytes.len() < end {
-                    bytes.resize(end, 0);
-                }
-                bytes[start..end].copy_from_slice(content);
-                Ok(())
-            });
+            let result =
+                self.rewrite_created_file(&mut window, object_id, end_offset, now, |bytes| {
+                    let start = usize::try_from(offset)
+                        .map_err(|_| CoreError::PrototypeLimit("write offset is too large"))?;
+                    let end = start + content.len();
+                    if bytes.len() < end {
+                        bytes.resize(end, 0);
+                    }
+                    bytes[start..end].copy_from_slice(content);
+                    Ok(())
+                });
             return self.finish_created_rewrite(window, result);
         }
         if let Err(error) = self.ensure_pending_file_layout(&mut window.pending, object_id) {
@@ -7845,12 +7850,13 @@ impl<D: BlockDevice> Volume<D> {
                 Err(failure) => return self.finish_created_rewrite(window, Err(failure)),
                 Ok(false) => {}
             }
-            let result = self.rewrite_created_file(&mut window, object_id, now, |bytes| {
-                let size = usize::try_from(new_size)
-                    .map_err(|_| CoreError::PrototypeLimit("file size limit reached"))?;
-                bytes.resize(size, 0);
-                Ok(())
-            });
+            let result =
+                self.rewrite_created_file(&mut window, object_id, new_size, now, |bytes| {
+                    let size = usize::try_from(new_size)
+                        .map_err(|_| CoreError::PrototypeLimit("file size limit reached"))?;
+                    bytes.resize(size, 0);
+                    Ok(())
+                });
             return self.finish_created_rewrite(window, result);
         }
         let pending_size = self.window.as_ref().and_then(|window| {
