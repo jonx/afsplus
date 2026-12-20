@@ -36,7 +36,7 @@ extern void afsplus_aros_trace_stage(const char *stage);
  * ExAll buffer. It is returned first by the next ACTION_EXAMINE_ALL. */
 struct AfsplusArosPendingEntry {
     struct AfsplusArosFileInfo info;
-    uint8_t name[MAXFILENAMELENGTH];
+    uint8_t name[AFSPLUS_EXT_NAME_MAX];
     uint8_t comment[AFSPLUS_DOS_COMMENT_MAX];
     uint32_t comment_length;
 };
@@ -3019,8 +3019,9 @@ int32_t afsplus_aros_packet_process(
             if (error == 0 && (packet->dp_Type == ACTION_EXAMINE_NEXT
                     || packet->dp_Type == ACTION_EXAMINE_NEXT64))
             {
+                /* One byte of fib_FileName holds the BCPL length. */
                 error = afsplus_aros_examine_next(context->filesystem, id,
-                    &info, name, sizeof(name));
+                    &info, name, sizeof(name) - 1);
                 /* The entry is a child of the examined directory. */
                 if (error == 0 && comments)
                     error = afsplus_aros_comment(context->filesystem, id,

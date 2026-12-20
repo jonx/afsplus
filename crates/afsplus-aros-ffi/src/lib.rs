@@ -1659,7 +1659,9 @@ pub extern "C" fn afsplus_aros_examine_next(
     bridge_status(filesystem, || {
         let bridge = bridge_mut(filesystem)?;
         validate_file_info_output(bridge, output, name, name_capacity)?;
-        let info = bridge.adapter.examine_next(lock)?;
+        let info = bridge
+            .adapter
+            .examine_next_with_capacity(lock, name_capacity as usize)?;
         copy_file_info(bridge, info, output, name, name_capacity)
     })
 }

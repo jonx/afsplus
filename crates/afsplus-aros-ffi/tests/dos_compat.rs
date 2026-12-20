@@ -481,3 +481,101 @@ fn c_boundary_reads_and_sets_the_volume_label() {
     assert_eq!((required, &label[..4]), (4, &b"Work"[..]));
     assert_eq!(afsplus_aros_unmount(filesystem), 0);
 }
+
+#[test]
+fn directory_names_follow_the_output_buffer_and_reopen_verbatim() {
+    let mut device = formatted();
+    let fs = mount(&mut device);
+    let mut root = 0;
+    assert_eq!(
+        afsplus_aros_locate(fs, 0, ptr::null(), 0, AFSPLUS_AROS_LOCK_SHARED, &mut root),
+        0
+    );
+    let names = [
+        "a".repeat(107),
+        format!("b{}", "é".repeat(53)),
+        "c".repeat(108),
+        format!("d{}", "é".repeat(127)),
+        String::from("end"),
+    ];
+    let open = |name: &str, mode| {
+        let mut file = 0;
+        assert_eq!(
+            afsplus_aros_open(
+                fs,
+                root,
+                name.as_ptr(),
+                name.len() as u32,
+                mode,
+                10,
+                0,
+                &mut file
+            ),
+            0
+        );
+        assert_eq!(afsplus_aros_close(fs, file), 0);
+    };
+    for name in &names {
+        open(name, AFSPLUS_AROS_OPEN_NEW_FILE);
+    }
+    let scan = |capacity: u32, expected: &[usize]| {
+        assert_eq!(afsplus_aros_rewind_directory(fs, root), 0);
+        let mut info = AfsplusArosFileInfo::default();
+        let mut text = [0xAA; 256];
+        // An invalid destination must not consume the first entry.
+        assert_eq!(
+            afsplus_aros_examine_next(fs, root, &mut info, text.as_mut_ptr(), 106),
+            207
+        );
+        for &i in expected {
+            assert_eq!(
+                afsplus_aros_examine_next(fs, root, &mut info, text.as_mut_ptr(), capacity),
+                0
+            );
+            assert_eq!(&text[..info.name_length as usize], names[i].as_bytes());
+            assert_eq!(text[capacity as usize], 0xAA);
+        }
+        assert_eq!(
+            afsplus_aros_examine_next(fs, root, &mut info, text.as_mut_ptr(), capacity),
+            232
+        );
+    };
+    scan(255, &[0, 1, 2, 3, 4]);
+    scan(107, &[0, 1, 4]);
+    for name in &names {
+        open(name, AFSPLUS_AROS_OPEN_OLD_FILE);
+        let mut lock = 0;
+        assert_eq!(
+            afsplus_aros_locate(
+                fs,
+                root,
+                name.as_ptr(),
+                name.len() as u32,
+                AFSPLUS_AROS_LOCK_SHARED,
+                &mut lock
+            ),
+            0
+        );
+        let mut info = AfsplusArosFileInfo::default();
+        let mut fib = [0; 107];
+        assert_eq!(
+            afsplus_aros_examine_lock(fs, lock, &mut info, fib.as_mut_ptr(), 107),
+            if name.len() > 107 { 207 } else { 0 }
+        );
+        assert_eq!(afsplus_aros_free_lock(fs, lock), 0);
+        assert_eq!(
+            afsplus_aros_locate_path(
+                fs,
+                root,
+                name.as_ptr(),
+                name.len() as u32,
+                AFSPLUS_AROS_LOCK_SHARED,
+                &mut lock,
+            ),
+            0
+        );
+        assert_eq!(afsplus_aros_free_lock(fs, lock), 0);
+    }
+    assert_eq!(afsplus_aros_free_lock(fs, root), 0);
+    assert_eq!(afsplus_aros_unmount(fs), 0);
+}

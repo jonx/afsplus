@@ -40,6 +40,7 @@ pub struct ArosConfig {
     pub volume_name: Vec<u8>,
     pub max_file_handles: usize,
     pub max_locks: usize,
+    /// Name payload of a fixed DOS FileInfoBlock. ExAll has its own buffer.
     pub max_file_info_name_bytes: usize,
     /// Explicit request to let a classic protection write replace security
     /// metadata the classic view cannot express. Off by default: such a write
@@ -556,7 +557,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
             if self.vfs.stat(object_id)?.kind == NodeKind::Symlink {
                 return Err(ArosError::IsSoftLink);
             }
-            let stored_name = self.encode_stored_name(stored)?;
+            let stored_name = self.encode_stored_name(stored.into_bytes())?;
             self.remember_parent(object_id, base_object, &stored_name);
             (object_id, Some(base_object), stored_name)
         };
@@ -618,7 +619,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
             if self.vfs.stat(child)?.kind == NodeKind::Symlink {
                 return Err(ArosError::IsSoftLink);
             }
-            let stored_name = self.encode_stored_name(stored)?;
+            let stored_name = self.encode_stored_name(stored.into_bytes())?;
             self.remember_parent(child, object, &stored_name);
             (object, parent, name) = (child, Some(object), stored_name);
         }
@@ -733,7 +734,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
             (OpenMode::OldFile, Ok((object_id, stored)))
             | (OpenMode::ReadWrite, Ok((object_id, stored)))
             | (OpenMode::NewFile, Ok((object_id, stored))) => {
-                (object_id, self.encode_name(stored.as_bytes())?)
+                (object_id, self.encode_stored_name(stored.into_bytes())?)
             }
             (OpenMode::OldFile, Err(error)) => return Err(error.into()),
             (OpenMode::ReadWrite | OpenMode::NewFile, Err(VfsError::NotFound)) => {
@@ -2085,18 +2086,38 @@ impl<D: BlockDevice> ArosAdapter<D> {
 
     pub fn examine_lock(&mut self, lock: LockId) -> Result<FileInfo, ArosError> {
         let state = self.lock_state(lock)?.clone();
-        let stat = self.vfs.stat(state.object_id)?;
-        self.file_info(stat, state.name, 0)
+        self.fixed_file_info(state.object_id, state.name)
     }
 
     pub fn examine_file(&mut self, handle: FileHandleId) -> Result<FileInfo, ArosError> {
         let state = self.file_state(handle)?.clone();
-        let stat = self.vfs.stat(state.object_id)?;
-        self.file_info(stat, state.name, 0)
+        self.fixed_file_info(state.object_id, state.name)
+    }
+
+    fn fixed_file_info(&mut self, object: ObjectId, name: Vec<u8>) -> Result<FileInfo, ArosError> {
+        if name.len() > self.config.max_file_info_name_bytes {
+            return Err(ArosError::ObjectTooLarge);
+        }
+        let stat = self.vfs.stat(object)?;
+        self.file_info(stat, name, 0)
     }
 
     pub fn examine_next(&mut self, lock: LockId) -> Result<FileInfo, ArosError> {
-        let (object_id, directory_handle, cookie) = {
+        self.examine_next_with_capacity(lock, self.config.max_file_info_name_bytes)
+    }
+
+    /// Share the lock cursor between ExNext and ExAll. A fixed-size record
+    /// skips names it cannot hold: a truncated spelling could name another
+    /// file. ExAll supplies room for a full component before packing batches.
+    pub fn examine_next_with_capacity(
+        &mut self,
+        lock: LockId,
+        name_capacity: usize,
+    ) -> Result<FileInfo, ArosError> {
+        if name_capacity < self.config.max_file_info_name_bytes {
+            return Err(ArosError::ObjectTooLarge);
+        }
+        let (object_id, directory_handle, mut cookie) = {
             let state = self.lock_state(lock)?;
             (state.object_id, state.directory_handle, state.next_cookie)
         };
@@ -2116,16 +2137,24 @@ impl<D: BlockDevice> ArosAdapter<D> {
         // last when a commit invalidates the cursor, so this walk no longer
         // carries a rule of its own; it was the only implementation of it
         // until the FUSE root proved every adapter needs the same one.
-        let page = self.vfs.read_live_directory(handle, cookie, 1)?;
-        let Some(entry) = page.entries.into_iter().next() else {
-            return Err(ArosError::NoMoreEntries);
-        };
-        let state = self.locks.get_mut(&lock).expect("validated lock");
-        state.next_cookie = page.next_cookie;
-        let stat = self.vfs.stat(entry.object_id)?;
-        let name = self.encode_name(&entry.name)?;
-        self.remember_parent(entry.object_id, object_id, &name);
-        self.file_info(stat, name, page.next_cookie)
+        loop {
+            let page = self.vfs.read_live_directory(handle, cookie, 1)?;
+            let Some(entry) = page.entries.into_iter().next() else {
+                return Err(ArosError::NoMoreEntries);
+            };
+            cookie = page.next_cookie;
+            self.locks
+                .get_mut(&lock)
+                .expect("validated lock")
+                .next_cookie = cookie;
+            let name = self.encode_stored_name(entry.name)?;
+            if name.len() > name_capacity {
+                continue;
+            }
+            let stat = self.vfs.stat(entry.object_id)?;
+            self.remember_parent(entry.object_id, object_id, &name);
+            return self.file_info(stat, name, cookie);
+        }
     }
 
     pub fn rewind_directory(&mut self, lock: LockId) -> Result<(), ArosError> {
@@ -2239,9 +2268,6 @@ impl<D: BlockDevice> ArosAdapter<D> {
     }
 
     fn file_info(&self, stat: Stat, name: Vec<u8>, disk_key: u64) -> Result<FileInfo, ArosError> {
-        if name.len() > self.config.max_file_info_name_bytes {
-            return Err(ArosError::ObjectTooLarge);
-        }
         let entry_type = match stat.kind {
             NodeKind::File => EntryType::File,
             NodeKind::Directory if stat.object_id == OBJECT_ROOT => EntryType::Root,
@@ -2286,14 +2312,12 @@ impl<D: BlockDevice> ArosAdapter<D> {
         }
     }
 
-    /// [`Self::encode_name`] of a stored name the caller owns: on a UTF-8
-    /// mount the name is its own encoding, and its buffer is kept.
-    fn encode_stored_name(&self, stored: String) -> Result<Vec<u8>, ArosError> {
+    /// Keep the original buffer on UTF-8 mounts. Only a fixed DOS output
+    /// structure limits the spelling; locks and file handles keep it whole.
+    fn encode_stored_name(&self, stored: Vec<u8>) -> Result<Vec<u8>, ArosError> {
         match self.config.name_encoding {
-            NameEncoding::Utf8 if stored.len() <= self.config.max_file_info_name_bytes => {
-                Ok(stored.into_bytes())
-            }
-            _ => self.encode_name(stored.as_bytes()),
+            NameEncoding::Utf8 => Ok(stored),
+            NameEncoding::Latin1 => self.encode_text(&stored),
         }
     }
 
@@ -2333,23 +2357,6 @@ impl<D: BlockDevice> ArosAdapter<D> {
                 })
                 .collect(),
         }
-    }
-
-    fn encode_name(&self, utf8: &[u8]) -> Result<Vec<u8>, ArosError> {
-        let encoded = match self.config.name_encoding {
-            NameEncoding::Utf8 => utf8.to_vec(),
-            NameEncoding::Latin1 => std::str::from_utf8(utf8)
-                .map_err(|_| ArosError::NotDosDisk)?
-                .chars()
-                .map(|character| {
-                    u8::try_from(u32::from(character)).map_err(|_| ArosError::ObjectTooLarge)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        };
-        if encoded.len() > self.config.max_file_info_name_bytes {
-            return Err(ArosError::ObjectTooLarge);
-        }
-        Ok(encoded)
     }
 
     /// The object, parent and name a lock on the root carries.
