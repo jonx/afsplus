@@ -289,3 +289,32 @@ fn deleted_tree_invalidates_once_and_does_not_follow_replacements() {
         .unwrap();
     assert!(drain(&mut fs).is_empty());
 }
+
+#[test]
+fn a_full_watch_table_survives_partial_drains_and_rearms_after_reads() {
+    let count = ArosConfig::default().max_watches;
+    let mut fs = adapter(count);
+    let root = fs.locate(None, b"", LockAccess::Shared).unwrap();
+    let ids: Vec<_> = (0..count)
+        .map(|_| fs.add_watch(Some(root), b"").unwrap())
+        .collect();
+    let file = fs
+        .open(None, b"saved", OpenMode::NewFile, timestamp(1))
+        .unwrap();
+    assert_eq!(fs.drain_watches(&mut []), 0);
+    for id in ids.chunks(8) {
+        assert_eq!(drain(&mut fs), id);
+    }
+    fs.rewind_directory(root).unwrap();
+    assert_eq!(fs.examine_next(root).unwrap().name, b"saved");
+    assert!(drain(&mut fs).is_empty());
+    fs.write(file, b"data", timestamp(2)).unwrap();
+    assert!(drain(&mut fs).is_empty());
+    fs.close(file).unwrap();
+    fs.remove_watch(ids[0]).unwrap();
+    for id in ids[1..].chunks(8) {
+        assert_eq!(drain(&mut fs), id);
+    }
+    assert!(drain(&mut fs).is_empty());
+    fs.free_lock(root).unwrap();
+}

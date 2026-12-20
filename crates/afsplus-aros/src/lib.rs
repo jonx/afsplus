@@ -444,6 +444,9 @@ pub struct ArosAdapter<D: BlockDevice> {
     /// `ACTION_WRITE_PROTECT` state: the pass key while protected.
     write_protect: Option<u32>,
     watches: BTreeMap<WatchId, Watch>,
+    // A conservative hint. Reading a directory drains after every packet,
+    // but no read can arm a watch.
+    watches_may_be_pending: bool,
     /// The task that opened each snapshot reader or directory: only it may
     /// close the handle without fresh authority (ADR-125).
     snapshot_owners: BTreeMap<u64, u64>,
@@ -496,6 +499,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
             next_enumerator: 1,
             write_protect: None,
             watches: BTreeMap::new(),
+            watches_may_be_pending: false,
             snapshot_owners: BTreeMap::new(),
             next_lock: 1,
             next_file: 1,
@@ -1985,6 +1989,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
         {
             if let Some(path) = watch.relative.as_mut() {
                 path.clear();
+                self.watches_may_be_pending = true;
                 watch.pending = true;
                 if removed {
                     watch.object = None;
@@ -2005,10 +2010,13 @@ impl<D: BlockDevice> ArosAdapter<D> {
     /// returns how many were written. Watches that did not fit stay pending,
     /// so no event is lost and the table never grows with the change rate.
     pub fn drain_watches(&mut self, output: &mut [WatchId]) -> usize {
+        if !self.watches_may_be_pending {
+            return 0;
+        }
         let mut count = 0;
         for (id, watch) in &mut self.watches {
             if count == output.len() {
-                break;
+                return count;
             }
             if watch.pending {
                 watch.pending = false;
@@ -2016,10 +2024,12 @@ impl<D: BlockDevice> ArosAdapter<D> {
                 count += 1;
             }
         }
+        self.watches_may_be_pending = false;
         count
     }
 
     fn touch(&mut self, parent: ObjectId, decoded_name: &str) {
+        self.watches_may_be_pending = !self.watches.is_empty();
         // Only classic name watches need a comparison key and fresh lookup.
         // A subtree-only workload can report a change from retained paths.
         let mut key = None;
