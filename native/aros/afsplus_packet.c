@@ -29,6 +29,8 @@ extern void afsplus_aros_trace_stage(const char *stage);
 /* fib_Comment holds a length byte and 79 characters; ACTION_SET_COMMENT
  * refuses more and every report is cut to it. */
 #define AFSPLUS_DOS_COMMENT_MAX 79
+/* Return control to DOS even when the caller supplied a huge buffer. */
+#define AFSPLUS_EXALL_BATCH 32
 
 /* One directory entry read from the filesystem that did not fit the caller's
  * ExAll buffer. It is returned first by the next ACTION_EXAMINE_ALL. */
@@ -3102,7 +3104,7 @@ int32_t afsplus_aros_packet_process(
             break;
 
         end = cursor + (size_t)packet->dp_Arg3;
-        for (;;)
+        while (control->eac_Entries < AFSPLUS_EXALL_BATCH)
         {
             if (!lock->exall_pending)
             {

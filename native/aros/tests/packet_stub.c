@@ -3384,6 +3384,42 @@ int main(void)
             packet.dp_Arg5 = (SIPTR)&control;
         }
 
+        /* Even a large buffer must return to the port between batches.
+         * At an exact boundary the final call reports zero entries. */
+        {
+            union { uint8_t bytes[8192]; void *align; } large;
+            for (int32_t count = 64; count <= 65; ++count)
+            {
+                int32_t seen = 0;
+                stub_directory_size = count;
+                memset(&control, 0, sizeof(control));
+                initialize_packet(&packet, ACTION_EXAMINE_ALL);
+                packet.dp_Arg1 = (SIPTR)root;
+                packet.dp_Arg2 = (SIPTR)large.bytes;
+                packet.dp_Arg3 = sizeof(large.bytes);
+                packet.dp_Arg4 = ED_DATE;
+                packet.dp_Arg5 = (SIPTR)&control;
+                do
+                {
+                    assert(afsplus_aros_packet_process(context, &packet) == 0);
+                    assert(control.eac_Entries <= 32);
+                    if (packet.dp_Res1 == DOSTRUE)
+                        assert(control.eac_Entries == 32);
+                    entry = (struct ExAllData *)large.bytes;
+                    for (ULONG i = 0; i < control.eac_Entries; ++i)
+                    {
+                        assert(entry != NULL && entry->ed_Size == (ULONG)seen + 10);
+                        ++seen;
+                        entry = entry->ed_Next;
+                    }
+                    assert(!control.eac_Entries || entry == NULL);
+                    assert(stub_directory_at == seen);
+                } while (packet.dp_Res1 == DOSTRUE);
+                assert(packet.dp_Res2 == ERROR_NO_MORE_ENTRIES);
+                assert(seen == count && control.eac_Entries == (ULONG)(count - 64));
+            }
+        }
+
         initialize_packet(&packet, ACTION_EXAMINE_ALL_END);
         packet.dp_Arg1 = (SIPTR)root;
         rewinds = rewind_count;

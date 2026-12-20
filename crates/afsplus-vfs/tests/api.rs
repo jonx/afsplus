@@ -756,3 +756,45 @@ fn the_sticky_bit_is_refused_and_changes_nothing() {
         "a mode outside the permission bits is a different refusal"
     );
 }
+
+#[test]
+fn single_entry_walks_only_resume_from_delivered_names() {
+    let mut vfs = Vfs::mount(formatted(), MountOptions::default()).unwrap();
+    let dir = vfs.create_directory(OBJECT_ROOT, "sub", ts(1)).unwrap();
+    for name in ["alpha", "bravo", "charlie", "delta"] {
+        vfs.create_file(OBJECT_ROOT, name, ts(2)).unwrap();
+    }
+    for name in ["one", "two", "three"] {
+        vfs.create_file(dir, name, ts(3)).unwrap();
+    }
+    vfs.sync_filesystem().unwrap();
+    let root = vfs.open_directory(OBJECT_ROOT).unwrap();
+    let sub = vfs.open_directory(dir).unwrap();
+    let first = vfs.read_directory(root, 0, 1).unwrap();
+    assert_eq!(first.entries[0].name, b"alpha");
+    assert_eq!(first.next_cookie, 1);
+    assert!(!first.eof);
+    let zero = vfs.read_directory(root, 1, 0).unwrap();
+    assert!(zero.entries.is_empty() && !zero.eof);
+    assert_eq!(zero.next_cookie, 1);
+    // Same generation and ordinal in another directory.
+    assert_eq!(
+        vfs.read_directory(sub, 1, 1).unwrap().entries[0].name,
+        b"three"
+    );
+    assert_eq!(vfs.read_directory(root, 0, 1).unwrap(), first);
+    vfs.unlink_file(OBJECT_ROOT, "bravo", ts(4)).unwrap();
+    vfs.create_file(OBJECT_ROOT, "beta", ts(5)).unwrap();
+    vfs.sync_filesystem().unwrap();
+    let second = vfs.read_directory(root, first.next_cookie, 1).unwrap();
+    assert_eq!(second.entries[0].name, b"beta");
+    assert_eq!(second.next_cookie, 2);
+    assert_eq!(
+        vfs.read_directory(root, 2, 1).unwrap().entries[0].name,
+        b"charlie"
+    );
+    let last = vfs.read_directory(root, 4, 1).unwrap();
+    assert_eq!(last.entries[0].name, b"sub");
+    assert!(last.eof);
+    assert_eq!(vfs.read_directory(root, 0, 1).unwrap(), first);
+}

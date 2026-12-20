@@ -25,8 +25,8 @@ use afsplus_block::BlockDevice;
 use afsplus_core::flight::FlightRecorder;
 use afsplus_core::name_key::comparison_key;
 use afsplus_core::volume::{
-    BatchOp, DataUpdatePolicy, DirectoryCursor, FileEditLimits, ObjectMetadata, PreservedMetadata,
-    SecurityProjectionPolicy, Volume,
+    BatchOp, DataUpdatePolicy, DirectoryCursor, DirectoryPage as CorePage, FileEditLimits,
+    ObjectMetadata, PreservedMetadata, SecurityProjectionPolicy, Volume,
 };
 pub use afsplus_core::AttributeWriteMode;
 use afsplus_core::{
@@ -549,6 +549,16 @@ pub fn reclaim_backlog_high_blocks(total_blocks: u64) -> u64 {
     (total_blocks / 16).max(4_096)
 }
 
+// One page per volume, shared by sequential walks. Only committed names
+// are retained. Visibility, metadata and the resume point are evaluated
+// for the entry actually returned, even after an intervening write.
+struct DirectoryAhead {
+    directory: ObjectId,
+    cursor: DirectoryCursor,
+    remaining: std::vec::IntoIter<DirEntry>,
+    eof: bool,
+}
+
 pub struct Vfs<D: BlockDevice> {
     volume: Volume<D>,
     handles: BTreeMap<Handle, OpenHandle>,
@@ -570,6 +580,7 @@ pub struct Vfs<D: BlockDevice> {
     /// Listings begun while the window changed their directory
     /// ([`Self::read_directory`]).
     window_listings: BTreeMap<Handle, WindowListing>,
+    directory_ahead: Option<DirectoryAhead>,
     next_handle: Handle,
     idle_maintenance: bool,
     /// The checkpoint generation and reclaim backlog an idle reclaim step
@@ -644,6 +655,7 @@ impl<D: BlockDevice> Vfs<D> {
             snapshot_directories: BTreeMap::new(),
             directory_resume: BTreeMap::new(),
             window_listings: BTreeMap::new(),
+            directory_ahead: None,
             next_handle: 1,
             idle_maintenance: true,
             idle_reclaim_rest: None,
@@ -1416,6 +1428,61 @@ impl<D: BlockDevice> Vfs<D> {
         }
     }
 
+    fn committed_page(
+        &mut self,
+        directory: ObjectId,
+        cursor: DirectoryCursor,
+        limit: usize,
+    ) -> Result<CorePage, CoreError> {
+        // ExNext asks for one entry at a time. Amortise the tree descent
+        // without ever advancing the caller's cookie past an unread name.
+        const READ_AHEAD: usize = 16;
+        if limit != 1 || cursor.generation != self.volume.generation() {
+            return self
+                .volume
+                .read_directory_page(directory, Some(cursor), limit);
+        }
+        let hit = self
+            .directory_ahead
+            .as_ref()
+            .is_some_and(|page| page.directory == directory && page.cursor == cursor);
+        if !hit {
+            let page = match self
+                .volume
+                .read_directory_page(directory, Some(cursor), READ_AHEAD)
+            {
+                Ok(page) if page.entries.len() > 1 => page,
+                Ok(page) => return Ok(page),
+                // A later bad entry must not hide a readable prefix.
+                Err(CoreError::Corrupt(_) | CoreError::Format(_)) => {
+                    return self.volume.read_directory_page(directory, Some(cursor), 1);
+                }
+                // Never hide a failed device read by retrying it.
+                Err(error) => return Err(error),
+            };
+            self.directory_ahead = Some(DirectoryAhead {
+                directory,
+                cursor,
+                remaining: page.entries.into_iter(),
+                eof: page.eof,
+            });
+        }
+        let page = self.directory_ahead.as_mut().expect("filled page");
+        let entry = page.remaining.next().expect("nonempty page");
+        page.cursor.ordinal += 1;
+        let next = page.cursor;
+        let exhausted = page.remaining.len() == 0;
+        let eof = exhausted && page.eof;
+        if exhausted {
+            self.directory_ahead = None;
+        }
+        Ok(CorePage {
+            entries: vec![entry],
+            next,
+            eof,
+        })
+    }
+
     pub fn read_directory(
         &mut self,
         handle: Handle,
@@ -1487,24 +1554,24 @@ impl<D: BlockDevice> Vfs<D> {
         // write. So a stale cursor is recovered here, once, by resuming
         // after the entry this handle returned last, which is a stored name
         // and not an ordinal and therefore survives the commit.
-        let mut page = match self.volume.read_directory_page(
+        let mut page = match self.committed_page(
             object_id,
-            Some(DirectoryCursor {
+            DirectoryCursor {
                 generation,
                 ordinal: cookie,
-            }),
+            },
             max_entries,
         ) {
             Err(CoreError::Stale) => {
                 let last = self.directory_resume.get(&handle).cloned();
                 let ordinal = self.resume_directory_after(handle, last.as_deref())?;
                 let generation = self.volume.generation();
-                self.volume.read_directory_page(
+                self.committed_page(
                     object_id,
-                    Some(DirectoryCursor {
+                    DirectoryCursor {
                         generation,
                         ordinal,
-                    }),
+                    },
                     max_entries,
                 )?
             }
@@ -1525,12 +1592,10 @@ impl<D: BlockDevice> Vfs<D> {
                 }
             }
             let visible = self.visible_entries(std::mem::take(&mut page.entries))?;
-            if !visible.is_empty() || page.eof {
+            if !visible.is_empty() || page.eof || max_entries == 0 {
                 break visible;
             }
-            page = self
-                .volume
-                .read_directory_page(object_id, Some(page.next), max_entries)?;
+            page = self.committed_page(object_id, page.next, max_entries)?;
         };
         Ok(DirectoryPage {
             entries: visible_entries.into_iter().map(listed).collect(),
