@@ -75,6 +75,27 @@
 #include <proto/kernel.h>
 #endif
 
+#if defined(__AROSEXEC_SMP__)
+#include <resources/task.h>
+#include <proto/task.h>
+
+/*
+ * The handler keeps what its processes share under atomics and
+ * execlock.resource, never under Forbid() alone (the heap, the thread keys,
+ * the security base, the medium claims): it may run on every CPU. Exec
+ * starts it on the boot CPU only, where every volume's packets would wait
+ * behind the programs that send them, and those behind the handler's long
+ * commits. The threads it starts inherit the mask.
+ */
+static void afsplus_aros_run_anywhere(struct ExecBase *SysBase)
+{
+    APTR TaskResBase = OpenResource((CONST_STRPTR)"task.resource");
+
+    if (TaskResBase != NULL)
+        SetTaskAffinity(FindTask(NULL), (APTR)TASKAFFINITY_ANY);
+}
+#endif
+
 /*
  * MacAROS's Rust std port obtains process arguments through these globals.
  * A DOS handler is entered through handler(SysBase), not main(argc, argv), so
@@ -1805,6 +1826,9 @@ static LONG handler_main(struct ExecBase *SysBase, struct DosPacket **death,
     uint32_t quit = 0;
 
     afsplus_aros_startup_trace(SysBase, UINT32_C(0x30100001));
+#if defined(__AROSEXEC_SMP__)
+    afsplus_aros_run_anywhere(SysBase);
+#endif
     process = (struct Process *)FindTask(NULL);
     port = &process->pr_MsgPort;
     afsplus_aros_startup_trace(SysBase, UINT32_C(0x30100002));

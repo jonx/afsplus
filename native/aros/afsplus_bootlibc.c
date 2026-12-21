@@ -137,17 +137,22 @@ void arc4random_buf(void *buffer, size_t length)
 {
     static uint64_t state;
     uint8_t *out = buffer;
+    uint64_t base;
 
-    Forbid();
-    state += (uint64_t)(uintptr_t)buffer ^ ((uint64_t)SysBase->DispCount << 32)
-        ^ (uint64_t)SysBase->IdleCount ^ (uint64_t)(uintptr_t)&length;
+    /* Handler processes share the stream and may run on other CPUs, where
+     * Forbid() does not reach: each call reserves its words atomically. */
+    base = __atomic_add_fetch(&state,
+        ((uint64_t)(uintptr_t)buffer ^ ((uint64_t)SysBase->DispCount << 32)
+            ^ (uint64_t)SysBase->IdleCount ^ (uint64_t)(uintptr_t)&length)
+            + UINT64_C(0x9E3779B97F4A7C15) * ((length + 7) / 8),
+        __ATOMIC_RELAXED);
     while (length > 0)
     {
         uint64_t word;
         size_t take;
 
-        state += UINT64_C(0x9E3779B97F4A7C15);
-        word = state;
+        base -= UINT64_C(0x9E3779B97F4A7C15);
+        word = base;
         word = (word ^ (word >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
         word = (word ^ (word >> 27)) * UINT64_C(0x94D049BB133111EB);
         word ^= word >> 31;
@@ -156,5 +161,4 @@ void arc4random_buf(void *buffer, size_t length)
         out += take;
         length -= take;
     }
-    Permit();
 }
