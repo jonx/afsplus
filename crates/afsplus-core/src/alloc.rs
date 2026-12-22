@@ -702,6 +702,15 @@ impl TxAllocator {
         self.free_block_floor
     }
 
+    /// Separate runs of blocks this transaction has taken or given up so
+    /// far, which its commit records in the snapshot ledger; zero on a
+    /// volume without one.
+    pub fn snapshot_ledger_runs(&self) -> usize {
+        self.snapshot.as_ref().map_or(0, |ledger| {
+            ledger.allocations.runs.len() + ledger.retirements.runs.len()
+        })
+    }
+
     /// Raw free blocks left after what this transaction has allocated.
     pub fn free_blocks_remaining(&self) -> u64 {
         let made_available = self

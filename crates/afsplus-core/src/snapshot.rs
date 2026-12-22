@@ -226,6 +226,20 @@ pub fn read_lifetime_page<D: BlockDevice>(
     generation: u64,
     limit: usize,
 ) -> Result<LifetimePage, CoreError> {
+    let (state, _, _) = read_ledger_state(dev, geo, root, generation)?;
+    read_lifetime_page_at(dev, geo, root, generation, limit, state.scan_position)
+}
+
+/// [`read_lifetime_page`] from a position a page before it returned, for a
+/// scan that reads several pages before it publishes where it stopped.
+pub fn read_lifetime_page_at<D: BlockDevice>(
+    dev: &mut D,
+    geo: &Geometry,
+    root: u64,
+    generation: u64,
+    limit: usize,
+    position: u64,
+) -> Result<LifetimePage, CoreError> {
     let fetch = limit
         .checked_add(1)
         .filter(|_| limit != 0)
@@ -233,7 +247,7 @@ pub fn read_lifetime_page<D: BlockDevice>(
             "snapshot page limit must be positive and leave lookahead room",
         ))?;
     let (state, count, mut stats) = read_ledger_state(dev, geo, root, generation)?;
-    let low = state.scan_position.max(1);
+    let low = position.max(1);
     let (previous, reads) =
         tree::lookup_floor(dev, geo, root, lifetime_spec(generation), &key_u64(low - 1))?;
     add_stats(&mut stats, reads);

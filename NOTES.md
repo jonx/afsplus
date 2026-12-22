@@ -9,6 +9,7 @@ Entry format: `## YYYY-MM-DD — title`.
 
 <!-- toc -->
 
+- [2026-12-22 — Deleted space comes back from the snapshot ledger](#2026-12-22--deleted-space-comes-back-from-the-snapshot-ledger)
 - [2026-11-17 — Preserve UTC file times through DOS metadata packets](#2026-11-17--preserve-utc-file-times-through-dos-metadata-packets)
 - [2026-11-12 — Populate an image from the Mac at window speed](#2026-11-12--populate-an-image-from-the-mac-at-window-speed)
 - [2026-11-12 — Mount a stopped lab image from the Mac](#2026-11-12--mount-a-stopped-lab-image-from-the-mac)
@@ -245,6 +246,21 @@ Entry format: `## YYYY-MM-DD — title`.
 
 <!-- /toc -->
 
+
+## 2026-12-22 — Deleted space comes back from the snapshot ledger
+
+The 32 GiB DATA volume of the native M1 kept 6 GiB of deleted files. It is
+formatted for snapshots and has none. Its lifetime ledger held 143 000
+records, a commit scanned 64 of them, and nothing else scanned any: idle time
+looked at the reclaim queue only, which was empty, and so did a write that
+found no room. The free space left was in runs of four blocks, which made
+installing an 850 MB program take ten minutes instead of two.
+
+Idle time and short operations now search the ledger, as
+[docs/07](docs/07-allocation.md) describes. The test of the second case found
+another loss: a delayed window of large writes into fragmented space needed
+more ledger edits than a commit may make, and was refused with its 120
+changes. The window is now committed before that.
 
 ## 2026-11-17 — Preserve UTC file times through DOS metadata packets
 

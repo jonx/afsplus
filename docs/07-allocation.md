@@ -248,6 +248,18 @@ the capacity advertised for normal growth. VFS `statfs`, `afsplus-info` and
 consumed after an emergency operation; in that state available capacity is
 zero until bounded reclaim restores it.
 
+On a volume formatted for persistent snapshots the blocks of a deleted file
+first go to the lifetime ledger ([ADR-071](../adr/ADR-071-snapshot-lifetime-prototype.md)),
+and a scan of it moves those that no snapshot holds to the reclaim queue. An
+ordinary commit scans one page of `SNAPSHOTRECLAIM` records. A maintenance
+step reads up to 64 pages until it finds blocks to move. Idle time runs these
+steps once the ledger holds 4 096 blocks of deleted data, and an operation
+short of space runs them for any. A whole pass that moves nothing ends the
+search until 4 096 more blocks are deleted or a snapshot is made or removed.
+A delayed window is committed once its changes make an eighth of the
+`SNAPSHOTEDIT` budget in separate runs of blocks, because a commit beyond the
+budget is refused with everything it holds.
+
 This rule is runtime policy and adds no on-disk bit or bitmap ownership class.
 [ADR-067](../adr/ADR-067-epoch1-allocation-state.md) closes Q3 by selecting the
 triple-version region structures, fixed `3N` allocation-root pool, bitmap

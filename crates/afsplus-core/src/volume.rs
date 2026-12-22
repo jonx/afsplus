@@ -497,6 +497,8 @@ pub struct Volume<D: BlockDevice> {
     pending_reservation_initializations: u64,
     pending_prewritten_data_blocks: u64,
     snapshot_limits: Option<SnapshotWorkLimits>,
+    /// Ledger pages one transaction may read: one, or more for maintenance.
+    snapshot_scan_pages: usize,
     snapshot_handles: BTreeMap<u64, Weak<()>>,
     snapshot_mount: Arc<()>,
     /// Where the committed object map places the records asked for last.
@@ -705,6 +707,7 @@ impl<D: BlockDevice> Volume<D> {
             pending_reservation_initializations: 0,
             pending_prewritten_data_blocks: 0,
             snapshot_limits: None,
+            snapshot_scan_pages: 1,
             snapshot_handles: BTreeMap::new(),
             snapshot_mount: Arc::new(()),
             object_memo: ObjectMemo::for_capacity(0),

@@ -470,6 +470,14 @@ const RECLAIM_STEPS_CROWDED: usize = 64;
 /// Orphan cleanups, and reclaim steps, one idle tick of a delayed mount runs.
 const IDLE_STEPS_PER_TICK: usize = 32;
 
+/// Blocks of deleted data the snapshot ledger may keep before idle time looks
+/// for them there. A search reads the whole ledger, so it is not worth a few
+/// blocks; the scan every commit runs a little of finds those in time.
+const LEDGER_SEARCH_BLOCKS: u64 = 4_096;
+
+/// Ledger steps of one idle tick, or of one operation short of space.
+const LEDGER_STEPS: usize = 8;
+
 /// Entries of a directory that is listed through the open window, from a
 /// list in memory; a larger one is committed and paged through its tree.
 pub const WINDOW_LISTING_MAX: usize = 1_024;
@@ -594,6 +602,13 @@ pub struct Vfs<D: BlockDevice> {
     /// Any transaction moves the generation and ends the rest, and so does
     /// a remount; a step that failed never starts one.
     idle_reclaim_rest: Option<(u64, u64)>,
+    /// The search of the snapshot ledger under way: the registry root and
+    /// retired blocks it started from, and whether it has returned any.
+    /// `None` until a scan starts at the ledger's beginning.
+    ledger_search: Option<(u64, u64, bool)>,
+    /// The registry root and retired blocks a whole search left, having
+    /// found none it may return: snapshots hold them.
+    ledger_rest: Option<(u64, u64)>,
     inline_maintenance: bool,
     durability: Durability,
     /// Clock of the first and the latest change the open window holds, and
@@ -662,6 +677,8 @@ impl<D: BlockDevice> Vfs<D> {
             next_handle: 1,
             idle_maintenance: true,
             idle_reclaim_rest: None,
+            ledger_search: None,
+            ledger_rest: None,
             inline_maintenance: true,
             durability: Durability::Sync,
             window_first: None,
@@ -783,9 +800,7 @@ impl<D: BlockDevice> Vfs<D> {
             // A batch per turn, so that a volume permanently at its floor
             // pays one commit for the room it needs and not one per orphan.
             let step = match self.cleanup_orphan_batch(ORPHANS_PER_BATCH, now) {
-                Ok((0, _)) => self
-                    .reclaim_space_inner(1, now)
-                    .map(|blocks| blocks as usize),
+                Ok((0, _)) => self.return_space(true, now).map(|blocks| blocks as usize),
                 Ok((done, _)) => Ok(done),
                 Err(error) => Err(error),
             };
@@ -854,7 +869,93 @@ impl<D: BlockDevice> Vfs<D> {
             };
             step.unwrap_or(0)
         };
-        cleaned > 0 || returned > 0
+        // A search that fails is not tried again until something changes.
+        let searching = match self.search_ledger(LEDGER_STEPS, false, now) {
+            Ok(moved) => moved > 0 || self.ledger_waits(false),
+            Err(_) => false,
+        };
+        cleaned > 0 || returned > 0 || searching
+    }
+
+    /// Whether the snapshot ledger holds enough deleted data for a search.
+    /// A volume `short` of space searches for any.
+    ///
+    /// On a volume formatted for snapshots a deleted file's blocks go to
+    /// this ledger first, and only a scan of it moves those no snapshot
+    /// holds to the reclaim queue. Every commit scans a little and nothing
+    /// else did: a volume without a single snapshot kept six gigabytes of
+    /// deleted files, was slow for want of contiguous space, and would have
+    /// refused a write as full.
+    fn ledger_waits(&self, short: bool) -> bool {
+        let Some((root, retired)) = self.volume.ledger_retired_blocks() else {
+            return false;
+        };
+        let held = match self.ledger_rest {
+            Some((rest_root, blocks)) if rest_root == root => blocks,
+            _ => 0,
+        };
+        retired.saturating_sub(held) >= if short { 1 } else { LEDGER_SEARCH_BLOCKS }
+    }
+
+    /// Moves deleted data from the snapshot ledger to the reclaim queue and
+    /// says how many blocks. Stops when the queue has enough to do.
+    fn search_ledger(&mut self, steps: usize, short: bool, now: Timespec) -> Result<u64, VfsError> {
+        let mut moved = 0;
+        for _ in 0..steps {
+            let (tables, most) = self.volume.reclaim_queue_tables();
+            if !self.ledger_waits(short)
+                || tables * 4 >= most.max(1)
+                || self.volume.reclaim_pending_blocks() > DELAYED_RECLAIM_MAX_BLOCKS
+            {
+                break;
+            }
+            let step = self.volume.snapshot_maintenance_step(now)?;
+            moved += step.blocks_transferred;
+            if let Some((_, _, found)) = &mut self.ledger_search {
+                *found |= step.blocks_transferred > 0;
+            }
+            if step.scan_wrapped {
+                let now_held = self.volume.ledger_retired_blocks();
+                if let (Some((root, started, false)), Some((now_root, left))) =
+                    (self.ledger_search, now_held)
+                {
+                    if root == now_root {
+                        self.ledger_rest = Some((root, started.min(left)));
+                    }
+                }
+                self.ledger_search = now_held.map(|(root, blocks)| (root, blocks, false));
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Returns deleted space, from the reclaim queue or, when that has none
+    /// to give, from the snapshot ledger. Zero when nothing can be returned.
+    fn return_space(&mut self, short: bool, now: Timespec) -> Result<u64, VfsError> {
+        let returned = self.reclaim_space_inner(1, now)?;
+        if returned > 0 {
+            return Ok(returned);
+        }
+        let mut moved = 0;
+        while self.ledger_waits(short) {
+            let generation = self.volume.generation();
+            moved = self.search_ledger(LEDGER_STEPS, short, now)?;
+            // The queue may be too full to take any: then nothing ran.
+            if moved > 0 || self.volume.generation() == generation {
+                break;
+            }
+        }
+        // The two checkpoints that still name the moved blocks go first.
+        for _ in 0..3 {
+            if moved == 0 {
+                break;
+            }
+            let returned = self.reclaim_space_inner(1, now)?;
+            if returned > 0 {
+                return Ok(returned);
+            }
+        }
+        Ok(moved)
     }
 
     fn forget_window(&mut self) {
@@ -925,7 +1026,9 @@ impl<D: BlockDevice> Vfs<D> {
         self.window_last = Some(now);
         self.last_change = Some(now);
         self.window_changes = self.window_changes.saturating_add(1);
-        if self.delayed() && self.window_changes >= self.window_ops_max {
+        if self.delayed()
+            && (self.window_changes >= self.window_ops_max || self.volume.window_ledger_crowded())
+        {
             self.commit_window(now)?;
         }
         Ok(())
@@ -2010,7 +2113,11 @@ impl<D: BlockDevice> Vfs<D> {
         if self.volume.mount_mode() != MountMode::ReadWrite || !self.idle_maintenance {
             return Ok(false);
         }
-        if self.volume.first_orphan()?.is_none() && self.volume.reclaim_pending_blocks() == 0 {
+        let short = self.volume.window_available_blocks() < self.volume.ident().total_blocks / 32;
+        if self.volume.first_orphan()?.is_none()
+            && self.volume.reclaim_pending_blocks() == 0
+            && !self.ledger_waits(short)
+        {
             return Ok(false);
         }
         // Maintenance cannot run beside an open data window, and a writer
@@ -2022,7 +2129,7 @@ impl<D: BlockDevice> Vfs<D> {
         let progressed = if self.cleanup_orphan_batch(ORPHANS_PER_BATCH, now)?.0 > 0 {
             true
         } else {
-            self.reclaim_space_inner(1, now)? > 0
+            self.return_space(short, now)? > 0
         };
         self.note_reclaim_backlog();
         Ok(progressed)
@@ -2044,8 +2151,11 @@ impl<D: BlockDevice> Vfs<D> {
         }
         self.cleanup_orphans_inner(budget, now)?;
         self.reclaim_space_inner(budget, now)?;
+        self.search_ledger(budget.min(LEDGER_STEPS), false, now)?;
         self.note_reclaim_backlog();
-        Ok(self.volume.first_orphan()?.is_some() || self.volume.reclaim_pending_blocks() > 0)
+        Ok(self.volume.first_orphan()?.is_some()
+            || self.volume.reclaim_pending_blocks() > 0
+            || self.ledger_waits(false))
     }
 
     /// Retire the storage of unlinked files that nobody still has open, and say

@@ -7,6 +7,11 @@ use afsplus_format::tree::key_u64;
 
 const PAGE_ENTRIES: usize = 64;
 
+/// Ledger pages a maintenance step reads in search of blocks to return. An
+/// ordinary commit reads one. A ledger of 143 000 records, nearly all of
+/// live files, took two thousand commits to go through once at that rate.
+const MAINTENANCE_SCAN_PAGES: usize = 64;
+
 /// Runtime experiment budgets, supplied explicitly until qualification selects
 /// admission defaults. They do not change the on-disk representation.
 #[derive(Debug, Clone, Copy)]
@@ -868,6 +873,33 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// Whether the open window should be committed for the sake of the
+    /// snapshot ledger. A commit edits a bounded number of ledger records, up
+    /// to three for a run of blocks, and one that needs more is refused with
+    /// all its changes: a few hundred large writes into fragmented free
+    /// space were enough. An eighth of the bound leaves room for the largest
+    /// write that may follow the last look.
+    pub fn window_ledger_crowded(&self) -> bool {
+        match (&self.window, self.snapshot_limits) {
+            (Some(window), Some(limits)) => {
+                window.tx.snapshot_ledger_runs() >= limits.max_edit_records.div_ceil(8)
+            }
+            _ => false,
+        }
+    }
+
+    /// Blocks no live file holds and the lifetime ledger still does, with the
+    /// registry root they were counted under: a snapshot made or deleted
+    /// changes that root, and with it which of them may be returned. `None`
+    /// on a volume without persistent snapshots.
+    pub fn ledger_retired_blocks(&self) -> Option<(u64, u64)> {
+        let state = self.state.snapshots?;
+        Some((
+            self.checkpoint.snapshot_roots?.registry,
+            state.ledger.retained_blocks,
+        ))
+    }
+
     /// Maintenance reports scan progress separately from physical promotion.
     /// A wrapped pass containing protected runs may reclaim nothing.
     pub fn snapshot_maintenance_step(
@@ -904,7 +936,10 @@ impl<D: BlockDevice> Volume<D> {
         self.snapshot_state()?;
         self.snapshot_limits()?;
         let before = self.generation();
-        self.reclaim_step(now)?;
+        self.snapshot_scan_pages = MAINTENANCE_SCAN_PAGES;
+        let step = self.reclaim_step(now);
+        self.snapshot_scan_pages = 1;
+        step?;
         if self.generation() == before {
             return Ok(SnapshotMaintenance {
                 ledger_retired_blocks: self.snapshot_state()?.ledger.retained_blocks,
@@ -1012,21 +1047,29 @@ impl<D: BlockDevice> Volume<D> {
         let mut transfers = Vec::new();
         let mut next_position = None;
         if state.ledger.retained_blocks != 0 {
-            let page = snapshot::read_lifetime_page(
-                &mut self.dev,
-                &self.ident.geometry(),
-                roots.lifetimes,
-                self.checkpoint.generation,
-                limits.reclaim_records,
-            )?;
-            stats.records_scanned = page.records.len() as u64;
-            stats.scan_wrapped = page.next_position == 0;
-            next_position = Some(page.next_position);
-            transfers = page
-                .records
-                .into_iter()
-                .filter(|run| run.record.retirement != 0)
-                .collect();
+            let mut position = state.ledger.scan_position;
+            for _ in 0..self.snapshot_scan_pages {
+                let page = snapshot::read_lifetime_page_at(
+                    &mut self.dev,
+                    &self.ident.geometry(),
+                    roots.lifetimes,
+                    self.checkpoint.generation,
+                    limits.reclaim_records,
+                    position,
+                )?;
+                stats.records_scanned += page.records.len() as u64;
+                stats.scan_wrapped = page.next_position == 0;
+                position = page.next_position;
+                transfers = page
+                    .records
+                    .into_iter()
+                    .filter(|run| run.record.retirement != 0)
+                    .collect();
+                if stats.scan_wrapped || !transfers.is_empty() {
+                    break;
+                }
+            }
+            next_position = Some(position);
             if !transfers.is_empty() {
                 let mut next = Some(0);
                 let mut seen = 0usize;

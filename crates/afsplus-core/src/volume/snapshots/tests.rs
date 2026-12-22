@@ -2476,7 +2476,7 @@ fn repeated_near_full_cycles_preserve_retained_views_and_recover_capacity() {
                 total_steps += 1;
                 total_scanned += progress.records_scanned;
                 total_promoted += progress.blocks_promoted;
-                assert!(progress.records_scanned <= scan_budget as u64);
+                assert!(progress.records_scanned <= (scan_budget * MAINTENANCE_SCAN_PAGES) as u64);
                 if let Some(stats) = volume.last_commit_stats() {
                     max_allocator = max_allocator.max(stats.alloc.allocator_ram_bytes);
                 }
