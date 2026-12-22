@@ -26,7 +26,9 @@
 #include <dos/notify.h>
 #include <exec/errors.h>
 #include <exec/execbase.h>
+#include <exec/interrupts.h>
 #include <exec/memory.h>
+#include <exec/pm.h>
 #include <libraries/locale.h>
 #include <proto/dos.h>
 #include <proto/exec.h>
@@ -155,6 +157,13 @@ struct AfsplusArosHandler {
     uint32_t commit_retry;
     uint32_t commit_late;
     uint32_t commit_retry_packets;
+    /* Exec's reset callback, which has this process write the volume before
+     * the machine goes off or restarts; see shutdown_callback(). */
+    struct Interrupt shutdown_interrupt;
+    struct Task *shutdown_waiter;
+    int32_t shutdown_bit;
+    uint32_t shutdown_registered;
+    uint32_t shutting_down;
     uint8_t *bounce;
     uintptr_t dma_mask;
     uint32_t bounce_size;
@@ -443,6 +452,86 @@ static void retry_commit_policy(struct AfsplusArosHandler *handler)
     bug("[AFSPLUS] timer.device opened after the mount; commit policy %s"
         " (error %d)\n", handler->commit_delayed ? "delayed" : "SYNC",
         (int)error);
+}
+
+/*
+ * System shutdown. A delayed mount keeps changes in memory for a second or
+ * more, so a file saved just before a restart would be gone after it. Exec
+ * calls this at the filesystem level (SD_PRI_DOS), before the storage
+ * drivers and whatever turns the machine off, from a task of its own that
+ * may wait, and gives up on it after a while. The library belongs to the
+ * handler process, so that is asked to write the volume and this waits until
+ * it has. A shutdown in supervisor mode can wait for nothing and gets no
+ * flush.
+ */
+static AROS_INTH1(shutdown_callback, struct AfsplusArosHandler *, handler)
+{
+    AROS_INTFUNC_INIT
+
+    struct ExecBase *SysBase = handler->SysBase;
+
+    if (handler->shutdown_interrupt.is_Node.ln_Type & 0x80)
+        return FALSE;
+    SetSignal(0, SIGF_SINGLE);
+    handler->shutdown_waiter = FindTask(NULL);
+    Signal(&handler->process->pr_Task, 1UL << handler->shutdown_bit);
+    Wait(SIGF_SINGLE);
+    return FALSE;
+
+    AROS_INTFUNC_EXIT
+}
+
+/* Without a free signal bit the mount goes on as it did before there was a
+ * callback: its changes reach the disk when they are due. */
+static void open_shutdown(struct AfsplusArosHandler *handler)
+{
+    struct ExecBase *SysBase = handler->SysBase;
+
+    handler->shutdown_bit = AllocSignal(-1);
+    if (handler->shutdown_bit < 0)
+        return;
+    handler->shutdown_interrupt.is_Node.ln_Pri = SD_PRI_DOS;
+    handler->shutdown_interrupt.is_Node.ln_Name = (char *)"afsplus-handler";
+    handler->shutdown_interrupt.is_Code = (VOID_FUNC)shutdown_callback;
+    handler->shutdown_interrupt.is_Data = handler;
+    AddResetCallback(&handler->shutdown_interrupt);
+    handler->shutdown_registered = 1;
+}
+
+static void close_shutdown(struct AfsplusArosHandler *handler)
+{
+    struct ExecBase *SysBase = handler->SysBase;
+
+    if (!handler->shutdown_registered)
+        return;
+    RemResetCallback(&handler->shutdown_interrupt);
+    FreeSignal(handler->shutdown_bit);
+    handler->shutdown_registered = 0;
+}
+
+/* Once the system goes down nothing waits any more: what a program still
+ * writes is on the disk before the handler sleeps again. */
+static void write_for_shutdown(struct AfsplusArosHandler *handler,
+    uint32_t asked)
+{
+    struct ExecBase *SysBase = handler->SysBase;
+
+    if (asked)
+        handler->shutting_down = 1;
+    if (handler->shutting_down && (asked || handler->commit_changed)
+        && handler->filesystem != NULL && !handler->media_removed)
+    {
+        int32_t error = afsplus_aros_flush(handler->filesystem);
+
+        if (error != 0)
+            bug("[AFSPLUS] the volume could not be written before the"
+                " shutdown: error %d\n", (int)error);
+    }
+    if (asked && handler->shutdown_waiter != NULL)
+    {
+        Signal(handler->shutdown_waiter, SIGF_SINGLE);
+        handler->shutdown_waiter = NULL;
+    }
 }
 
 static void *packet_allocate(void *context, size_t size)
@@ -1488,6 +1577,7 @@ static void cleanup_handler(struct AfsplusArosHandler *handler)
         (void)afsplus_aros_packet_destroy(handler->packets);
         handler->packets = NULL;
     }
+    close_shutdown(handler);
     close_wait_timer(handler);
     /* A NotifyMessage can stay out for good: EndNotify takes back only the
      * messages still queued at the application, and one already fetched by
@@ -1558,6 +1648,10 @@ static void cleanup_handler(struct AfsplusArosHandler *handler)
     if (handler->DOSBase != NULL)
         CloseLibrary((struct Library *)handler->DOSBase);
     afsplus_aros_startup_trace(SysBase, UINT32_C(0x60000007));
+    /* A shutdown that began while the volume was being unmounted waits for
+     * the writes above. */
+    if (handler->shutdown_waiter != NULL)
+        Signal(handler->shutdown_waiter, SIGF_SINGLE);
     FreeMem(handler, sizeof(*handler));
 
     (void)DOSBase;
@@ -1929,12 +2023,18 @@ static LONG handler_main(struct ExecBase *SysBase, struct DosPacket **death,
 
     if (state->volume_registered)
         disk_event(state, IECLASS_DISKINSERTED);
+    open_shutdown(state);
 
     while (!quit)
     {
+        ULONG shutdown_signal = state->shutdown_registered
+            ? 1UL << state->shutdown_bit : 0;
+        ULONG signals;
+
         afsplus_aros_startup_trace(SysBase, UINT32_C(0x30200004));
-        Wait((1UL << port->mp_SigBit)
+        signals = Wait((1UL << port->mp_SigBit)
             | (1UL << state->notify_port->mp_SigBit)
+            | shutdown_signal
             | (state->timer_open
                 ? 1UL << state->timer_port->mp_SigBit : 0));
         afsplus_aros_startup_trace(SysBase, UINT32_C(0x30200005));
@@ -2000,7 +2100,10 @@ static LONG handler_main(struct ExecBase *SysBase, struct DosPacket **death,
                 reply_packet(port, SysBase, packet);
         }
         if (!quit)
+        {
+            write_for_shutdown(state, (signals & shutdown_signal) != 0);
             run_wait_timer(state);
+        }
     }
 
     /* Retain the medium claim until unmount/flush and CloseDevice finish.
