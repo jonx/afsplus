@@ -553,6 +553,9 @@ from a program calling the C boundary directly before this.
 gather and are committed together after one idle second, or once the oldest
 is five seconds old: the handler's timer calls `afsplus_aros_commit_due` with
 its clock, and `ACTION_FLUSH`, inhibit, dismount and fsync commit at once.
+A system shutdown or restart through Exec (`ShutdownA`, `ColdReboot`) commits
+too: the handler registers a reset callback at `SD_PRI_DOS`, before the storage
+drivers stop.
 Closing a file is not one of them. `ACTION_END` closes the handle and asks
 for no commit, as the Fast File System does not flush on a close either, so
 a program that needs its bytes on the disk calls `Flush()` or fsyncs the
