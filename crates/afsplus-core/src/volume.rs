@@ -6254,6 +6254,29 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// Whether the open window made `directory_id`, which then has no
+    /// committed tree to page through.
+    pub fn window_created_directory(&self, directory_id: u64) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.pending.created_directories.contains(&directory_id))
+    }
+
+    /// What the open window makes of the committed `entry` of
+    /// `directory_id`: the entry itself, the one that replaced it, or
+    /// nothing when the window removed the name.
+    pub fn window_directory_entry(&self, directory_id: u64, entry: DirEntry) -> Option<DirEntry> {
+        let change = self
+            .window
+            .as_ref()
+            .and_then(|window| window.pending.dir_changes.get(&directory_id))
+            .and_then(|changes| changes.get(&entry.key));
+        match change {
+            Some(change) => change.clone(),
+            None => Some(entry),
+        }
+    }
+
     /// The entries of `directory_id` as a caller sees them while the open
     /// window changes them: the committed entries with the window's on top,
     /// in the order of their keys. `None` when the window changes nothing

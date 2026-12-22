@@ -207,6 +207,21 @@ a directory of 793 entries after a create went from 224 to 460 us each,
 the first one carrying the commit, to 50 to 57 us.
 `afsplus-vfs/tests/window_listing.rs` holds the cases.
 
+**Amendment, 2026-12-22 (a pass under way does not commit).** The amendment
+above covers a listing that begins while the window changes the directory. A
+pass that began on a committed directory still committed the window whenever
+the window had changed that directory since the last entry. `Delete ALL`
+deletes each file between two `ExNext` calls, so each deletion was a
+checkpoint of its own: on the native M1, 1,791 files in 745 drawers took
+11.3 s and 46,424 block writes, against 0.7 s to create them. The pass now
+goes on in the committed tree and asks the window about each entry: a name
+the window removed is passed over, one it replaced is returned as replaced.
+A name created meanwhile appears once a commit has published it after the
+entry returned last, or in the next pass; `readdir` and `ExNext` promise no
+more. Directories of any size profit, because nothing is copied. A pass that
+begins on a changed directory of more than 1,024 entries still commits once.
+`afsplus-vfs/tests/window_listing.rs` holds the cases.
+
 ## Consequences
 
 - An unprotected crash or power cut on AROS loses up to the maximum age of

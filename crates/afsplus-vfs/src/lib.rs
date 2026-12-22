@@ -1573,10 +1573,16 @@ impl<D: BlockDevice> Vfs<D> {
             }
             None => {}
         }
-        // A larger directory, or one changed after its listing began, is
-        // listed from the tree after the changes are committed; the
-        // cursor's recovery below absorbs the new generation.
-        if self.volume.window_changes_directory(object_id) {
+        // A larger directory is listed from the tree after the changes are
+        // committed; the cursor's recovery below absorbs the new generation.
+        // A pass already under way goes on in the committed tree, without
+        // the names the window removed since: `Delete ALL` deletes each
+        // file between two entries, and a commit here made every one of
+        // them a checkpoint. What is created meanwhile appears once a commit
+        // publishes it after the entry returned last, or in the next pass.
+        let under_way = self.directory_resume.contains_key(&handle)
+            && !self.volume.window_created_directory(object_id);
+        if !under_way && self.volume.window_changes_directory(object_id) {
             self.commit_window(Timespec::default())?;
         }
         // A cursor carries the generation it was made in, and the core
@@ -1625,7 +1631,11 @@ impl<D: BlockDevice> Vfs<D> {
                     }
                 }
             }
-            let visible = self.visible_entries(std::mem::take(&mut page.entries))?;
+            let entries = std::mem::take(&mut page.entries)
+                .into_iter()
+                .filter_map(|entry| self.volume.window_directory_entry(object_id, entry))
+                .collect();
+            let visible = self.visible_entries(entries)?;
             if !visible.is_empty() || page.eof {
                 break visible;
             }

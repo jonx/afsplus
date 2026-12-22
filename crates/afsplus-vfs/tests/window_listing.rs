@@ -158,3 +158,83 @@ fn a_large_directory_is_committed_and_listed_from_its_tree() {
         "a directory this large is listed after a commit"
     );
 }
+
+/// Reads `directory` one entry a call and deletes each file once the pass
+/// has moved to the next, as `Delete ALL` does; returns the names seen.
+fn delete_while_walking(vfs: &mut Vfs<MemoryBackend>, directory: u64) -> Vec<String> {
+    let handle = vfs.open_directory(directory).unwrap();
+    let mut seen: Vec<String> = Vec::new();
+    let mut cookie = 0;
+    loop {
+        let page = vfs.read_directory(handle, cookie, 1).unwrap();
+        if let Some(last) = seen.last() {
+            vfs.unlink_file(directory, last, at(3)).unwrap();
+        }
+        let Some(entry) = page.entries.first() else {
+            break;
+        };
+        seen.push(String::from_utf8(entry.name.clone()).unwrap());
+        cookie = page.next_cookie;
+    }
+    vfs.close(handle).unwrap();
+    seen
+}
+
+#[test]
+fn deleting_during_a_pass_commits_per_window_not_per_file() {
+    // Within one window, across several, and past the listing bound.
+    for count in [100, 1_000, 2 * WINDOW_LISTING_MAX] {
+        let mut vfs = delayed();
+        let drawer = vfs.create_directory(OBJECT_ROOT, "drawer", at(1)).unwrap();
+        let expected: Vec<_> = (0..count).map(|index| format!("file{index:05}")).collect();
+        for name in &expected {
+            vfs.create_file(drawer, name, at(1)).unwrap();
+        }
+        vfs.sync_filesystem().unwrap();
+        let before = vfs.generation();
+        assert_eq!(delete_while_walking(&mut vfs, drawer), expected);
+        let commits = vfs.generation() - before;
+        assert!(
+            commits <= 2 * (count as u64).div_ceil(512),
+            "{commits} commits for {count} deletions"
+        );
+        assert!(list(&mut vfs, drawer, 64).is_empty());
+        vfs.remove_directory(OBJECT_ROOT, "drawer", at(4)).unwrap();
+        vfs.sync_filesystem().unwrap();
+        assert!(list(&mut vfs, OBJECT_ROOT, 64).is_empty());
+    }
+}
+
+#[test]
+fn a_pass_from_the_tree_follows_the_window() {
+    let mut vfs = delayed();
+    for name in ["a", "b", "c", "d", "e"] {
+        vfs.create_file(OBJECT_ROOT, name, at(1)).unwrap();
+    }
+    vfs.sync_filesystem().unwrap();
+    let committed = vfs.generation();
+    let handle = vfs.open_directory(OBJECT_ROOT).unwrap();
+    let first = vfs.read_directory(handle, 0, 1).unwrap();
+    assert_eq!(first.entries[0].name, b"a");
+    let e = vfs.lookup(OBJECT_ROOT, "e").unwrap();
+    vfs.unlink_file(OBJECT_ROOT, "b", at(2)).unwrap();
+    vfs.unlink_file(OBJECT_ROOT, "c", at(2)).unwrap();
+    // "e" takes the place of "d", so the pass finds it there and only there.
+    vfs.rename(OBJECT_ROOT, "e", OBJECT_ROOT, "d", true, at(2))
+        .unwrap();
+    let mut rest = Vec::new();
+    let mut cookie = first.next_cookie;
+    loop {
+        let page = vfs.read_directory(handle, cookie, 1).unwrap();
+        rest.extend(page.entries.iter().map(|x| (x.name.clone(), x.object_id)));
+        cookie = page.next_cookie;
+        if page.eof {
+            break;
+        }
+    }
+    assert_eq!(rest, [(b"d".to_vec(), e)]);
+    assert_eq!(vfs.generation(), committed, "the pass committed the window");
+    vfs.close(handle).unwrap();
+    vfs.sync_filesystem().unwrap();
+    assert_eq!(names(&list(&mut vfs, OBJECT_ROOT, 8)), ["a", "d"]);
+}

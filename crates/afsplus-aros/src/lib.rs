@@ -1964,14 +1964,24 @@ impl<D: BlockDevice> ArosAdapter<D> {
                 .get_mut(&lock)
                 .expect("validated lock")
                 .next_cookie = cookie;
+            // A pass may name a file deleted since it began, and another
+            // program's delete must not end this one's walk.
+            let stat = match self.vfs.stat(entry.object_id) {
+                Err(VfsError::NotFound) if !self.names(object_id, &entry.name) => continue,
+                stat => stat?,
+            };
             let name = self.encode_stored_name(entry.name)?;
             if name.len() > name_capacity {
                 continue;
             }
-            let stat = self.vfs.stat(entry.object_id)?;
             self.remember_parent(entry.object_id, object_id, &name);
             return self.file_info(stat, name, cookie);
         }
+    }
+
+    /// Whether `directory` still has the stored `name`.
+    fn names(&mut self, directory: ObjectId, name: &[u8]) -> bool {
+        std::str::from_utf8(name).is_ok_and(|name| self.vfs.lookup(directory, name).is_ok())
     }
 
     pub fn rewind_directory(&mut self, lock: LockId) -> Result<(), ArosError> {

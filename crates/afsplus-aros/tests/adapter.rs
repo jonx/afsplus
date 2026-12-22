@@ -366,3 +366,33 @@ fn owner_metadata_is_persistent_and_visible_through_dos_examine() {
     let info = adapter.examine_lock(lock).unwrap();
     assert_eq!((info.owner_uid, info.owner_gid), (0, 20));
 }
+
+#[test]
+fn a_delete_by_another_program_does_not_end_a_walk() {
+    // The walk starts on a drawer the window changed, and on a committed one.
+    for synced in [false, true] {
+        let mut vfs = Vfs::mount(formatted(), MountOptions::default()).unwrap();
+        vfs.set_durability(afsplus_vfs::Durability::DELAYED)
+            .unwrap();
+        let mut adapter = ArosAdapter::new(vfs, ArosConfig::default());
+        let drawer = adapter
+            .create_directory(None, b"drawer", timestamp(1))
+            .unwrap();
+        for name in [&b"a"[..], b"b", b"c"] {
+            let file = adapter
+                .open(Some(drawer), name, OpenMode::NewFile, timestamp(1))
+                .unwrap();
+            adapter.write(file, name, timestamp(1)).unwrap();
+            adapter.close(file).unwrap();
+        }
+        if synced {
+            adapter.flush().unwrap();
+        }
+        assert_eq!(adapter.examine_next(drawer).unwrap().name, b"a");
+        adapter
+            .delete_object(Some(drawer), b"b", timestamp(2))
+            .unwrap();
+        assert_eq!(adapter.examine_next(drawer).unwrap().name, b"c");
+        assert_eq!(adapter.examine_next(drawer), Err(ArosError::NoMoreEntries));
+    }
+}
