@@ -9,6 +9,7 @@ Entry format: `## YYYY-MM-DD — title`.
 
 <!-- toc -->
 
+- [2026-12-22 — A directory walk no longer commits for every deletion](#2026-12-22--a-directory-walk-no-longer-commits-for-every-deletion)
 - [2026-12-22 — Deleted space comes back from the snapshot ledger](#2026-12-22--deleted-space-comes-back-from-the-snapshot-ledger)
 - [2026-11-17 — Preserve UTC file times through DOS metadata packets](#2026-11-17--preserve-utc-file-times-through-dos-metadata-packets)
 - [2026-11-12 — Populate an image from the Mac at window speed](#2026-11-12--populate-an-image-from-the-mac-at-window-speed)
@@ -246,6 +247,24 @@ Entry format: `## YYYY-MM-DD — title`.
 
 <!-- /toc -->
 
+
+## 2026-12-22 — A directory walk no longer commits for every deletion
+
+`Delete ALL` of 1,791 small files on the native M1 took 11.3 s and wrote
+190 MB; creating the same files took 0.7 s. The deletions were window
+operations, as ADR-121 wants. The commits came from the walk: each `ExNext`
+found the directory changed by the window and committed it before reading on.
+The walk now stays in the committed tree and filters its entries through the
+window ([ADR-121](adr/ADR-121-delayed-group-commit.md)). In the host test,
+100 deletions during a walk cost 99 commits before and at most 2 now.
+
+`ExNext` also ended with "object not found" when another program had deleted
+the entry the walk was about to describe. It goes on to the next one, unless
+the name still exists, which is damage and is still reported.
+
+Reading a page of the lifetime ledger from its own position read the
+ledger's root twice since this morning's change to the scan. It reads it
+once again; `snapshot_trees` counts the blocks and holds it there.
 
 ## 2026-12-22 — Deleted space comes back from the snapshot ledger
 
