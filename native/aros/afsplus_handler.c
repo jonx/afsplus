@@ -465,6 +465,9 @@ static void retry_commit_policy(struct AfsplusArosHandler *handler)
  * it has. A shutdown in supervisor mode can wait for nothing and gets no
  * flush.
  */
+#pragma GCC diagnostic push
+/* AROS_INTH1 declares the registers this does not use. */
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 static AROS_INTH1(shutdown_callback, struct AfsplusArosHandler *, handler)
 {
     AROS_INTFUNC_INIT
@@ -481,6 +484,7 @@ static AROS_INTH1(shutdown_callback, struct AfsplusArosHandler *, handler)
 
     AROS_INTFUNC_EXIT
 }
+#pragma GCC diagnostic pop
 
 /* Without a free signal bit the mount goes on as it did before there was a
  * callback: its changes reach the disk when they are due. */
@@ -493,7 +497,8 @@ static void open_shutdown(struct AfsplusArosHandler *handler)
         return;
     handler->shutdown_interrupt.is_Node.ln_Pri = SD_PRI_DOS;
     handler->shutdown_interrupt.is_Node.ln_Name = (char *)"afsplus-handler";
-    handler->shutdown_interrupt.is_Code = (VOID_FUNC)shutdown_callback;
+    handler->shutdown_interrupt.is_Code =
+        (VOID_FUNC)(void (*)(void))shutdown_callback;
     handler->shutdown_interrupt.is_Data = handler;
     AddResetCallback(&handler->shutdown_interrupt);
     handler->shutdown_registered = 1;
