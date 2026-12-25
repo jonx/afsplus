@@ -2172,7 +2172,11 @@ impl<D: BlockDevice> ArosAdapter<D> {
         let text = std::str::from_utf8(&stored).map_err(|_| ArosError::NotDosDisk)?;
         let composed: String = text.nfc().collect();
         let same = composed == text || self.vfs.name_key(&composed)? == self.vfs.name_key(text)?;
-        let encoded = if same { latin1(&composed) } else { latin1(text) };
+        let encoded = if same {
+            latin1(&composed)
+        } else {
+            latin1(text)
+        };
         Ok(encoded.unwrap_or(stored))
     }
 
