@@ -190,7 +190,7 @@ fn classic_namespaces_are_written_and_the_others_only_read() {
 }
 
 #[test]
-fn a_latin1_mount_spells_what_it_can_and_omits_the_rest() {
+fn a_latin1_mount_spells_what_it_can_and_keeps_the_rest_in_utf8() {
     let mut adapter = mounted(NameEncoding::Latin1);
     create(&mut adapter, b"note");
     // "user.caf\u{e9}" arrives as Latin-1 bytes and is stored as UTF-8.
@@ -227,6 +227,12 @@ fn a_latin1_mount_spells_what_it_can_and_omits_the_rest() {
     );
     assert_eq!(
         adapter.attribute_names(None, b"note").unwrap(),
-        [b'u', b's', b'e', b'r', b'.', b'c', b'a', b'f', 0xe9, 0]
+        b"user.caf\xe9\0user.\xe2\x82\xac\0"
+    );
+    assert_eq!(
+        adapter
+            .attribute(None, b"note", "user.\u{20ac}".as_bytes())
+            .unwrap(),
+        Some(b"2".to_vec())
     );
 }

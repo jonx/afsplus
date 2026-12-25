@@ -410,6 +410,17 @@ before cleanup; inspect both guest logs for fatal diagnostics and run the
 host checker on retained images. A hosted restart is not a physical
 power-loss test.
 
+### Names on the packet boundary
+
+The volume stores UTF-8. DOS programs read and draw names in ISO-8859-1, so
+that is what a mount gives them by default. A name with a character ISO-8859-1
+lacks keeps its UTF-8 bytes, and so does one whose ISO-8859-1 bytes would read
+as UTF-8. A name spelled the macOS way (letter, then accent) is composed first.
+A name from a program is taken as UTF-8 when it is valid UTF-8 and as
+ISO-8859-1 otherwise. Every name a listing returns therefore finds its file
+again, whichever kind of program asks. `ENCODING=UTF8` passes the stored bytes
+and refuses anything that is not UTF-8.
+
 Names are raw byte spans with an explicit encoding selected at mount. Examine
 functions write name bytes separately from `AfsplusArosFileInfo`; the packet
 layer adds the BCPL length byte and terminator required by `FileInfoBlock`.
@@ -542,8 +553,8 @@ worse than none, because the mount would run under a policy nobody chose.
 The DOSDriver's `Control` string is where a mountlist names what the numeric
 fields cannot ([`afsplus_control.h`](../native/aros/afsplus_control.h)):
 `SECURITY=PRESERVE|STRICT|DOWNGRADE` selects the projection policy of the
-section above, `ENCODING=UTF8|LATIN1` the encoding of names on the packet
-boundary, and `TRACE=<events>` gives the mount a trace ring of that many
+section above, `ENCODING=LATIN1|UTF8` the encoding of names on the packet
+boundary (`LATIN1` by default, see [below](#names-on-the-packet-boundary)), and `TRACE=<events>` gives the mount a trace ring of that many
 events, which it has not got by default. Settings are separated by spaces or commas, and keyword and
 value are compared without regard to case. Both policies were reachable only
 from a program calling the C boundary directly before this.

@@ -20,6 +20,7 @@ use afsplus_vfs::{
     AccessMode, Capabilities, Handle, NodeKind, ObjectId, Stat, StatFs, Vfs, VfsError,
 };
 pub use afsplus_vfs::{AttributeWriteMode, Durability, ExtentMap, ExtentRange};
+use unicode_normalization::UnicodeNormalization;
 
 pub type LockId = u64;
 pub type FileHandleId = u64;
@@ -30,8 +31,30 @@ pub const DISK_TYPE_AFS_PLUS: i32 = i32::from_be_bytes(*b"AFS+");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameEncoding {
+    /// Names pass as they are stored.
     Utf8,
+    /// The character set of the classic system. A name it can spell is given
+    /// in it; any other keeps its UTF-8 bytes, so a listing is complete and
+    /// every name it returns finds its file again. A name from a program is
+    /// taken as UTF-8 when it is valid UTF-8 and as ISO-8859-1 otherwise.
     Latin1,
+}
+
+/// `text` in ISO-8859-1, or `None` when it lacks a character or when the
+/// result would read as UTF-8 and so name something else.
+fn latin1(text: &str) -> Option<Vec<u8>> {
+    let bytes: Option<Vec<u8>> = text
+        .chars()
+        .map(|character| u8::try_from(u32::from(character)).ok())
+        .collect();
+    bytes.filter(|bytes| text.is_ascii() || std::str::from_utf8(bytes).is_err())
+}
+
+fn from_latin1(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(bytes.iter().map(|byte| char::from(*byte)).collect()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -459,21 +482,18 @@ pub struct ArosAdapter<D: BlockDevice> {
 impl<D: BlockDevice> ArosAdapter<D> {
     /// An empty `config.volume_name` names the volume after its committed
     /// label, the DOS volume name a handler publishes; a non-empty one
-    /// overrides it for the mount. A label that is empty or that the mount
-    /// encoding cannot express falls back to `AFS+`.
+    /// overrides it for the mount. An empty label becomes `AFS+`.
     pub fn new(mut vfs: Vfs<D>, mut config: ArosConfig) -> Self {
         if config.volume_name.is_empty() {
-            let from_label: Option<Vec<u8>> = match config.name_encoding {
-                NameEncoding::Utf8 => Some(vfs.volume_label().as_bytes().to_vec()),
-                NameEncoding::Latin1 => vfs
-                    .volume_label()
-                    .chars()
-                    .map(|character| u8::try_from(u32::from(character)).ok())
-                    .collect(),
-            };
-            config.volume_name = from_label
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| b"AFS+".to_vec());
+            let label = vfs.volume_label();
+            config.volume_name = match config.name_encoding {
+                NameEncoding::Latin1 => latin1(label),
+                NameEncoding::Utf8 => None,
+            }
+            .unwrap_or_else(|| label.as_bytes().to_vec());
+            if config.volume_name.is_empty() {
+                config.volume_name = b"AFS+".to_vec();
+            }
         }
         // The projection policy is mount runtime state that the core resets
         // to strict. The handler chooses it here, once, from the mount
@@ -2301,8 +2321,8 @@ impl<D: BlockDevice> ArosAdapter<D> {
         })
     }
 
-    /// A path component as the volume's UTF-8. A UTF-8 mount's component
-    /// is used where it lies; only Latin-1 needs a string of its own.
+    /// A path component as the volume's UTF-8. A component that is UTF-8 is
+    /// used where it lies; only Latin-1 needs a string of its own.
     fn decode_component<'a>(&self, bytes: &'a [u8]) -> Result<Cow<'a, str>, ArosError> {
         // Bounded before the scan and the Latin-1 allocation: a length is a
         // caller's claim, and no stored name is longer in any encoding.
@@ -2316,9 +2336,7 @@ impl<D: BlockDevice> ArosAdapter<D> {
             NameEncoding::Utf8 => std::str::from_utf8(bytes)
                 .map(Cow::Borrowed)
                 .map_err(|_| ArosError::InvalidComponentName),
-            NameEncoding::Latin1 => Ok(Cow::Owned(
-                bytes.iter().map(|byte| char::from(*byte)).collect(),
-            )),
+            NameEncoding::Latin1 => Ok(from_latin1(bytes)),
         }
     }
 
@@ -2326,9 +2344,23 @@ impl<D: BlockDevice> ArosAdapter<D> {
     /// structure limits the spelling; locks and file handles keep it whole.
     fn encode_stored_name(&self, stored: Vec<u8>) -> Result<Vec<u8>, ArosError> {
         match self.config.name_encoding {
-            NameEncoding::Utf8 => Ok(stored),
-            NameEncoding::Latin1 => self.encode_text(&stored),
+            NameEncoding::Latin1 if !stored.is_ascii() => self.latin1_name(stored),
+            _ => Ok(stored),
         }
+    }
+
+    /// macOS spells an accent as a character of its own. Such a name is
+    /// composed first, where the volume finds it under both spellings.
+    fn latin1_name(&self, stored: Vec<u8>) -> Result<Vec<u8>, ArosError> {
+        let text = std::str::from_utf8(&stored).map_err(|_| ArosError::NotDosDisk)?;
+        let composed: String = text.nfc().collect();
+        let same = composed == text || self.vfs.name_key(&composed)? == self.vfs.name_key(text)?;
+        let encoded = if same {
+            latin1(&composed)
+        } else {
+            latin1(text)
+        };
+        Ok(encoded.unwrap_or(stored))
     }
 
     /// Records where `child` hangs, for a later parent operation. A walk
@@ -2352,20 +2384,17 @@ impl<D: BlockDevice> ArosAdapter<D> {
             NameEncoding::Utf8 => std::str::from_utf8(bytes)
                 .map(str::to_owned)
                 .map_err(|_| ArosError::InvalidComponentName),
-            NameEncoding::Latin1 => Ok(bytes.iter().map(|byte| char::from(*byte)).collect()),
+            NameEncoding::Latin1 => Ok(from_latin1(bytes).into_owned()),
         }
     }
 
     fn encode_text(&self, utf8: &[u8]) -> Result<Vec<u8>, ArosError> {
         match self.config.name_encoding {
             NameEncoding::Utf8 => Ok(utf8.to_vec()),
-            NameEncoding::Latin1 => std::str::from_utf8(utf8)
-                .map_err(|_| ArosError::NotDosDisk)?
-                .chars()
-                .map(|character| {
-                    u8::try_from(u32::from(character)).map_err(|_| ArosError::ObjectTooLarge)
-                })
-                .collect(),
+            NameEncoding::Latin1 => {
+                let text = std::str::from_utf8(utf8).map_err(|_| ArosError::NotDosDisk)?;
+                Ok(latin1(text).unwrap_or_else(|| utf8.to_vec()))
+            }
         }
     }
 
