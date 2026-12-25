@@ -36,7 +36,7 @@ static void refuses(const char *text, uint32_t reason)
 
     check(result == reason);
     check(control.mount_flags == 0);
-    check(control.name_encoding == AFSPLUS_AROS_ENCODING_UTF8);
+    check(control.name_encoding == AFSPLUS_AROS_ENCODING_LATIN1);
     check(control.trace_events == 0);
     check(control.commit_seconds == AFSPLUS_CONTROL_COMMIT_DEFAULT
         && control.commit_named == 0);
@@ -50,7 +50,7 @@ int main(void)
     /* No string, an empty one and separators only: the defaults. */
     check(parse(NULL, &control) == AFSPLUS_CONTROL_OK);
     check(control.mount_flags == 0
-        && control.name_encoding == AFSPLUS_AROS_ENCODING_UTF8
+        && control.name_encoding == AFSPLUS_AROS_ENCODING_LATIN1
         && control.trace_events == 0);
     check(parse("", &control) == AFSPLUS_CONTROL_OK);
     check(parse("   ,, \t ", &control) == AFSPLUS_CONTROL_OK);

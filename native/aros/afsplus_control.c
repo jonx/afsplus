@@ -69,7 +69,8 @@ uint32_t afsplus_control_parse(const char *text, uint32_t length,
     uint32_t at = 0;
 
     parsed.mount_flags = 0;
-    parsed.name_encoding = AFSPLUS_AROS_ENCODING_UTF8;
+    /* DOS programs draw names in the system's character set. */
+    parsed.name_encoding = AFSPLUS_AROS_ENCODING_LATIN1;
     parsed.trace_events = 0;
     parsed.commit_seconds = AFSPLUS_CONTROL_COMMIT_DEFAULT;
     parsed.commit_named = 0;
