@@ -51,6 +51,7 @@ numeric lock/file-handle and durability semantics.
 - [Trackdisk viewport](#trackdisk-viewport)
 - [Qualification diagnostics](#qualification-diagnostics)
 - [Native lifecycle](#native-lifecycle)
+  - [Names on the packet boundary](#names-on-the-packet-boundary)
 - [Native handler shell](#native-handler-shell)
 - [Snapshot admission, capture and read-only views](#snapshot-admission-capture-and-read-only-views)
 - [Runtime qualification stages](#runtime-qualification-stages)
