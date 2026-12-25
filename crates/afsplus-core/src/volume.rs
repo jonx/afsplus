@@ -1975,7 +1975,7 @@ impl<D: BlockDevice> Volume<D> {
         now: Timespec,
         limits: FileEditLimits,
     ) -> Result<(), CoreError> {
-        self.trace_api(crate::flight::ApiMethod::WriteFileAtBounded, |volume| {
+        self.trace_api(crate::flight::ApiMethod::WriteFileAtAtomicCow, |volume| {
             volume.write_file_at_with_limits(object_id, offset, content, now, Some(limits), true)
         })
     }

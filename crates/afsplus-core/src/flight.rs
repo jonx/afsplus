@@ -526,6 +526,7 @@ pub enum ApiMethod {
     WindowSetObjectComment = 95,
     WindowSetAttributes = 96,
     WindowDirectoryEntries = 97,
+    WriteFileAtAtomicCow = 98,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

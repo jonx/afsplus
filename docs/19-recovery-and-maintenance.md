@@ -72,3 +72,11 @@ See [change-stream semantics](11-change-stream.md) and the
 [normative invariants](../spec/invariants.md#change-discovery).
 
 Neither operation may risk authoritative object or directory metadata.
+
+## Writes on a nearly full volume
+
+Below its low-water mark, a thirty-second of the volume, a write that still
+fits runs one round of maintenance for every 4,096 blocks the volume has lost
+since the last round (`ROOM_ROUND_BLOCKS`), not one for every call. A round
+returns at least twice what was lost, as long as deleted data is waiting. A
+write that does not fit reclaims until it does.

@@ -161,6 +161,12 @@ const ROOM_FOR_METADATA_BLOCKS: u64 = 1024;
 /// when it already fits; see `Vfs::keep_room`.
 const ROOM_STEPS_PER_OPERATION: u32 = 4;
 
+/// Blocks written on a volume below its low-water mark between two rounds of
+/// [`Vfs::keep_room`]. A round is a chain of checkpoints, and with little
+/// deleted data waiting it gives back no more than its own commits took, so
+/// an operation that fits does not pay one because the last one did.
+const ROOM_ROUND_BLOCKS: u64 = 4_096;
+
 /// Volume identity and negotiated feature masks for management output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VolumeIdentity {
@@ -602,6 +608,10 @@ pub struct Vfs<D: BlockDevice> {
     /// Any transaction moves the generation and ends the rest, and so does
     /// a remount; a step that failed never starts one.
     idle_reclaim_rest: Option<(u64, u64)>,
+    /// Available blocks after the last round of [`Self::keep_room`] that left
+    /// the volume below its low-water mark; the next waits for
+    /// [`ROOM_ROUND_BLOCKS`] fewer.
+    room_rest: Option<u64>,
     /// The search of the snapshot ledger under way: the registry root and
     /// retired blocks it started from, and whether it has returned any.
     /// `None` until a scan starts at the ledger's beginning.
@@ -677,6 +687,7 @@ impl<D: BlockDevice> Vfs<D> {
             next_handle: 1,
             idle_maintenance: true,
             idle_reclaim_rest: None,
+            room_rest: None,
             ledger_search: None,
             ledger_rest: None,
             inline_maintenance: true,
@@ -2087,21 +2098,41 @@ impl<D: BlockDevice> Vfs<D> {
         let stats = self.statfs();
         let needed = bytes.div_ceil(u64::from(stats.block_size.max(1))) + ROOM_FOR_METADATA_BLOCKS;
         let low_water = needed.max(stats.total_blocks / 32);
-        // A few steps toward the low-water mark per operation, so that no
-        // one operation holds up the volume for long; as many as it takes
-        // when the operation itself would not fit otherwise.
-        let mut steps = 0;
-        loop {
-            let available = self.volume.window_available_blocks();
-            if available >= low_water || (available >= needed && steps >= ROOM_STEPS_PER_OPERATION)
-            {
-                break;
+        let before = self.volume.window_available_blocks();
+        if before >= low_water {
+            self.room_rest = None;
+            return Ok(());
+        }
+        // An operation that fits runs a round only once the volume has lost
+        // ROOM_ROUND_BLOCKS since the last. A volume that is simply nearly
+        // full has nothing to give back but the blocks of its own commits,
+        // and every small write to it made a dozen checkpoints for them.
+        if before >= needed {
+            if let Some(rest) = self.room_rest {
+                let rest = rest.max(before);
+                if rest - before < ROOM_ROUND_BLOCKS {
+                    self.room_rest = Some(rest);
+                    return Ok(());
+                }
             }
+        }
+        // A few steps toward the low-water mark, so that no one operation
+        // holds up the volume for long, and more while they return less than
+        // twice what the volume lost since the last round; as many as it
+        // takes when the operation itself would not fit otherwise.
+        let enough = before.saturating_add(2 * ROOM_ROUND_BLOCKS);
+        let mut available = before;
+        let mut steps = 0;
+        while available < low_water
+            && (available < needed || steps < ROOM_STEPS_PER_OPERATION || available < enough)
+        {
             if !self.maintenance_step(now)? {
                 break;
             }
             steps += 1;
+            available = self.volume.window_available_blocks();
         }
+        self.room_rest = (available < low_water).then_some(available);
         Ok(())
     }
 
