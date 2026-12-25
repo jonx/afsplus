@@ -133,6 +133,50 @@ fn dos_semantics_cover_the_mountable_alpha_operation_slice() {
     assert!(report.is_clean(), "{:?}", report.errors);
 }
 
+/// Every spelling a listing returns must find its own file, whatever wrote it.
+#[test]
+fn a_latin1_mount_lists_every_name_and_finds_it_again() {
+    let mut vfs = Vfs::mount(formatted(), MountOptions::default()).unwrap();
+    let root = vfs.root_object();
+    let cases: [(&str, &[u8]); 5] = [
+        ("plain", b"plain"),
+        ("\u{e9}t\u{e9}", b"\xe9t\xe9"),
+        // The spelling of macOS: the accent is a character of its own.
+        ("cafe\u{301}", b"caf\xe9"),
+        ("\u{20ac}uro", "\u{20ac}uro".as_bytes()),
+        // Its ISO-8859-1 bytes would read as a UTF-8 e-acute.
+        ("\u{c3}\u{a9}", "\u{c3}\u{a9}".as_bytes()),
+    ];
+    for (stored, _) in cases {
+        vfs.create_file(root, stored, timestamp(1)).unwrap();
+    }
+    let mut adapter = ArosAdapter::new(
+        vfs,
+        ArosConfig {
+            name_encoding: NameEncoding::Latin1,
+            ..ArosConfig::default()
+        },
+    );
+    let lock = adapter.locate(None, b"", LockAccess::Shared).unwrap();
+    let mut listed = Vec::new();
+    while let Ok(info) = adapter.examine_next(lock) {
+        listed.push((info.name, info.object_id));
+    }
+    assert_eq!(listed.len(), cases.len());
+    for (stored, expected) in cases {
+        let (_, object) = listed
+            .iter()
+            .find(|(name, _)| name == expected)
+            .unwrap_or_else(|| panic!("{stored} not listed as {expected:x?}"));
+        for spelling in [expected, stored.as_bytes()] {
+            let found = adapter.locate(None, spelling, LockAccess::Shared).unwrap();
+            assert_eq!(adapter.examine_lock(found).unwrap().object_id, *object);
+            adapter.free_lock(found).unwrap();
+        }
+    }
+    adapter.free_lock(lock).unwrap();
+}
+
 #[test]
 fn latin1_names_round_trip_and_lock_conflicts_are_explicit() {
     let vfs = Vfs::mount(formatted(), MountOptions::default()).unwrap();

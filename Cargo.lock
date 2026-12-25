@@ -11,6 +11,7 @@ dependencies = [
  "afsplus-core",
  "afsplus-format",
  "afsplus-vfs",
+ "unicode-normalization",
 ]
 
 [[package]]
